@@ -38,3 +38,6 @@ sensor_db/
 CICIDS-2017/data/
 RoEduNet-SIMARGL2021/data/
 Framework/meta.json
+
+# Alternative preprocessed splits (e.g. Framework/data/nsl_none)
+Framework/data/
