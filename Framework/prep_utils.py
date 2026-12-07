@@ -59,14 +59,19 @@ def split_scale_save(
     oversample: str = "none",
     seed: int = 42,
     meta_extra: Optional[dict] = None,
+    *,
+    normal_class: str,
 ):
     """
     Args:
         X: raw features (numeric + categorical columns); y: integer labels 0..n_classes-1.
+        normal_class: name of the benign class in `class_names`; stored as meta.json["normal_class"].
         test_size: fraction of all rows held out as the test set.
         val_size: fraction of all rows held out as the validation set (taken from the non-test part).
         oversample: 'none' or 'balance' (RandomOverSampler on the training split only).
     """
+    if normal_class not in class_names:
+        raise ValueError(f"normal_class {normal_class!r} is not one of {list(class_names)}")
     categorical_cols = list(categorical_cols or [])
     numeric_cols = [c for c in X.columns if c not in categorical_cols]
     y = np.asarray(y, dtype=np.int64)
@@ -137,6 +142,7 @@ def split_scale_save(
 
     meta = {
         "class_names": list(class_names),
+        "normal_class": normal_class,
         "feature_names": feature_names,
         "categorical_columns": categorical_cols,
         "scaler": scaler,

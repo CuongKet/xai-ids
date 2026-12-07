@@ -153,6 +153,7 @@ def main():
         categorical_cols=CATEGORICAL,
         test_size=args.test_size, val_size=args.val_size,
         scaler=args.scaler, oversample=args.oversample, seed=args.seed,
+        normal_class="Normal",
         meta_extra={"dataset": "RoEduNet-SIMARGL2021", "feature_set": args.features, "raw_dir": raw_dir,
                     "excluded_id_columns": LEAKY_ID_COLUMNS, "include_malware": args.include_malware,
                     "max_rows": args.max_rows},

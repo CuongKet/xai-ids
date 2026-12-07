@@ -203,6 +203,7 @@ def preprocess_nsl_kdd(
             {
                 "dataset": "NSL-KDD",
                 "class_names": CLASS_NAMES,
+                "normal_class": "Normal",
                 "feature_names": list(X_train.columns),
                 "oversample": oversample_mode,
                 "val_size": val_size,

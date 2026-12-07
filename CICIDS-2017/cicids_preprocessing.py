@@ -163,6 +163,7 @@ def main():
         X, y, CLASS_NAMES, output_dir,
         test_size=args.test_size, val_size=args.val_size,
         scaler=args.scaler, oversample=args.oversample, seed=args.seed,
+        normal_class="BENIGN",
         meta_extra={"dataset": "CICIDS-2017", "feature_set": args.features, "raw_dir": raw_dir,
                     "max_rows": args.max_rows},
     )
