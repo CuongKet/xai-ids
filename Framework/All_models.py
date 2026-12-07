@@ -47,8 +47,10 @@ from sklearn.metrics import (
 from sklearn.preprocessing import LabelBinarizer
 
 SEED = 42
-# Default (NSL-KDD) class names; replaced at runtime by `class_names` from <data-dir>/meta.json if present.
-CLASS_NAMES = ["Normal", "DoS", "Probe", "R2L", "U2R"]
+# Used only when <data-dir>/meta.json is missing (original NSL-KDD layout).
+NSL_KDD_CLASSES = ["Normal", "DoS", "Probe", "R2L", "U2R"]
+# Accepted names of the benign class in meta.json files written before `normal_class` was recorded.
+KNOWN_NORMAL_NAMES = ("Normal", "BENIGN")
 
 MODEL_REGISTRY = {
     "1": "ada",
@@ -112,15 +114,32 @@ def MCC(TP, TN, FP, FN):
     return (TN * TP - FN * FP) / (((TP + FP + eps) * (TP + FN + eps) * (TN + FP + eps) * (TN + FN + eps)) ** 0.5)
 
 
-def load_class_names(data_dir: str):
+def load_dataset_meta(data_dir: str):
+    """Return (class_names, normal_index) for a preprocessed dataset directory.
+
+    `normal_index` comes from meta.json["normal_class"]. Older meta.json files without that key are accepted
+    only if exactly one class has a known benign name (Normal, BENIGN); anything else stops the run.
+    """
     meta_path = os.path.join(data_dir, "meta.json")
-    if os.path.exists(meta_path):
-        with open(meta_path) as f:
-            meta = json.load(f)
-        print(f"Dataset: {meta.get('dataset', '?')} | feature set: {meta.get('feature_set', '-')} | classes: {meta['class_names']}")
-        return list(meta["class_names"])
-    print("No meta.json found; assuming NSL-KDD classes.")
-    return ["Normal", "DoS", "Probe", "R2L", "U2R"]
+    if not os.path.exists(meta_path):
+        print("No meta.json found; assuming NSL-KDD classes with 'Normal' as the normal class.")
+        return list(NSL_KDD_CLASSES), NSL_KDD_CLASSES.index("Normal")
+    with open(meta_path) as f:
+        meta = json.load(f)
+    class_names = list(meta["class_names"])
+    print(f"Dataset: {meta.get('dataset', '?')} | feature set: {meta.get('feature_set', '-')} | classes: {class_names}")
+    if "normal_class" in meta:
+        if meta["normal_class"] not in class_names:
+            raise SystemExit(f"{meta_path}: normal_class {meta['normal_class']!r} is not one of {class_names}")
+        return class_names, class_names.index(meta["normal_class"])
+    matches = [c for c in class_names if c in KNOWN_NORMAL_NAMES]
+    if len(matches) != 1:
+        raise SystemExit(
+            f"{meta_path} has no 'normal_class' and the normal class cannot be identified from {class_names}. "
+            "Re-run the dataset's preprocessing script."
+        )
+    print(f"meta.json has no 'normal_class'; using {matches[0]!r} (re-run preprocessing to record it).")
+    return class_names, class_names.index(matches[0])
 
 
 def load_artifacts(data_dir: str):
@@ -162,11 +181,11 @@ def compute_top_k_anova_features(X_train: pd.DataFrame, y_train: np.ndarray, k: 
     return top_k
 
 
-def _train_mlp_with_val_early_stopping(X_train, y_train, X_val, y_val, seed, max_epochs, patience):
+def _train_mlp_with_val_early_stopping(X_train, y_train, X_val, y_val, n_classes, seed, max_epochs, patience):
     """sklearn's built-in early_stopping splits the (oversampled) training data; use the real val split instead."""
     from sklearn.neural_network import MLPClassifier
 
-    classes = np.arange(len(CLASS_NAMES))
+    classes = np.arange(n_classes)
     model = MLPClassifier(hidden_layer_sizes=(100, 50), random_state=seed, shuffle=True)
     best_loss, best_model, best_epoch, wait = np.inf, None, 0, 0
     for epoch in range(1, max_epochs + 1):
@@ -188,13 +207,13 @@ def build_and_train_model(
     y_train: np.ndarray,
     X_val: pd.DataFrame,
     y_val: np.ndarray,
+    n_classes: int,
     seed: int = SEED,
     max_epochs: int = 200,
     patience: int = 10,
     allow_lgbm_fallback: bool = False,
 ):
-    """Train one model. Returns (model, run_name, training_info, train_time)."""
-    n_classes = len(CLASS_NAMES)
+    """Train one model on labels 0..n_classes-1. Returns (model, run_name, training_info, train_time)."""
     run_name = model_key
     info = {}
     start_train = time.time()
@@ -219,7 +238,7 @@ def build_and_train_model(
 
     elif model_key == "mlp":
         model, info = _train_mlp_with_val_early_stopping(
-            X_train, y_train, X_val, y_val, seed, max_epochs=max_epochs, patience=patience
+            X_train, y_train, X_val, y_val, n_classes, seed, max_epochs=max_epochs, patience=patience
         )
 
     elif model_key == "rf":
@@ -343,15 +362,78 @@ def build_and_train_model(
     return model, run_name, info, train_time
 
 
-def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray, y_proba: np.ndarray, split: str = "test", verbose: bool = True):
-    """Print the report and return a flat dict of metrics."""
-    labels = list(range(len(CLASS_NAMES)))
+def _ratio(num, den):
+    return float(num) / float(den) if den > 0 else float("nan")
+
+
+def confusion_rates(confusion, class_names, normal_index):
+    """Miss-rate metrics from a confusion matrix (rows = true class, columns = predicted class).
+
+    Per class: `<name>_support` (true rows) and `<name>_fnr` = FN / (TP + FN), NaN when the class has no rows.
+    This is exact and therefore not identical to 1 - `<name>_recall`, which carries a small epsilon.
+
+    If `normal_index` is given, a binary attack-vs-normal view is added: a row is an attack if its class is not
+    the normal class. An attack predicted as a different attack type counts as detected here (it is still a miss
+    in the per-class FNR). `bin_fnr` = attacks predicted normal / attacks; `bin_fpr` = normal rows predicted as
+    any attack / normal rows. Pass `normal_index=None` when there is no normal class (attack-only data); no
+    `bin_*` keys are produced then.
+    """
+    confusion = np.asarray(confusion)
+    n_classes = len(class_names)
+    if confusion.shape != (n_classes, n_classes):
+        raise ValueError(f"confusion matrix shape {confusion.shape} does not match {n_classes} classes")
+    rates = {}
+    for i, name in enumerate(class_names):
+        support = int(confusion[i, :].sum())
+        rates[f"{name}_support"] = support
+        rates[f"{name}_fnr"] = _ratio(support - confusion[i, i], support)
+    if normal_index is None:
+        return rates
+    if not 0 <= normal_index < n_classes:
+        raise ValueError(f"normal_index {normal_index} out of range for {n_classes} classes")
+    attack = np.ones(n_classes, dtype=bool)
+    attack[normal_index] = False
+    tp = confusion[np.ix_(attack, attack)].sum()  # attack predicted as any attack
+    fn = confusion[attack, normal_index].sum()  # attack predicted normal
+    fp = confusion[normal_index, attack].sum()  # normal predicted as any attack
+    tn = confusion[normal_index, normal_index]
+    rates.update({
+        "bin_fnr": _ratio(fn, tp + fn),
+        "bin_fpr": _ratio(fp, fp + tn),
+        "bin_precision": _ratio(tp, tp + fp),
+        "bin_recall": _ratio(tp, tp + fn),
+        "bin_f1": _ratio(2 * tp, 2 * tp + fp + fn),
+        "bin_support_attack": int(tp + fn),
+        "bin_support_normal": int(fp + tn),
+    })
+    return rates
+
+
+def evaluate_predictions(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    y_proba: np.ndarray,
+    class_names,
+    normal_index,
+    split: str = "test",
+    verbose: bool = True,
+):
+    """Print the report and return a flat dict of metrics.
+
+    `class_names` defines the label ids 0..n-1. `normal_index` is the id of the normal class, or None for
+    attack-only data (see `confusion_rates`).
+    """
+    class_names = list(class_names)
+    labels = list(range(len(class_names)))
     confusion = confusion_matrix(y_true, y_pred, labels=labels)
 
-    lb = LabelBinarizer()
-    lb.fit(labels)
     try:
-        roc_auc = roc_auc_score(lb.transform(y_true), y_proba, multi_class="ovr", average="macro")
+        if len(labels) == 2:
+            roc_auc = roc_auc_score(y_true, y_proba[:, 1])
+        else:
+            lb = LabelBinarizer()
+            lb.fit(labels)
+            roc_auc = roc_auc_score(lb.transform(y_true), y_proba, multi_class="ovr", average="macro")
     except ValueError:
         roc_auc = float("nan")
 
@@ -364,7 +446,7 @@ def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray, y_proba: np.nda
     }
 
     per_class_lines = []
-    for i, class_name in enumerate(CLASS_NAMES):
+    for i, class_name in enumerate(class_names):
         TP = confusion[i, i]
         FP = confusion[:, i].sum() - TP
         FN = confusion[i, :].sum() - TP
@@ -385,17 +467,20 @@ def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray, y_proba: np.nda
             f"Acc: {cls['acc']:.4f} | Prec: {cls['precision']:.4f} | Rec: {cls['recall']:.4f} | "
             f"F1: {cls['f1']:.4f} | BACC: {cls['bacc']:.4f} | MCC: {cls['mcc']:.4f}"
         )
+    metrics.update(confusion_rates(confusion, class_names, normal_index))
     metrics = {k: float(v) for k, v in metrics.items()}
     metrics["confusion_matrix"] = confusion.tolist()
 
     if verbose:
         print(f"\n[{split.upper()}] Classification Report:")
-        print(classification_report(y_true, y_pred, labels=labels, target_names=CLASS_NAMES, zero_division=0))
+        print(classification_report(y_true, y_pred, labels=labels, target_names=class_names, zero_division=0))
         print("Confusion Matrix:")
         print(confusion)
     print(
         f"\n[{split.upper()}] Macro F1: {metrics['macro_f1']:.4f} | Overall MCC: {metrics['mcc']:.4f} | "
-        f"Macro AUC-ROC (prob): {metrics['macro_auc']:.4f}\n"
+        f"Macro AUC-ROC (prob): {metrics['macro_auc']:.4f}"
+        + (f" | Attack FNR: {metrics['bin_fnr']:.4f} | False-alarm rate: {metrics['bin_fpr']:.4f}" if "bin_fnr" in metrics else "")
+        + "\n"
     )
     if verbose:
         print("\n".join(per_class_lines))
@@ -420,9 +505,17 @@ def save_run(model, run_name, seed, run_dir, record, y_proba_test):
 
 
 def append_results_csv(path, rows):
+    """Append rows; if the existing file has different columns, rewrite it with the union of columns."""
     df = pd.DataFrame(rows)
-    header = not os.path.exists(path)
-    df.to_csv(path, mode="a", header=header, index=False)
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        df.to_csv(path, index=False)
+        return
+    existing_columns = pd.read_csv(path, nrows=0).columns.tolist()
+    if existing_columns == df.columns.tolist():
+        df.to_csv(path, mode="a", header=False, index=False)
+        return
+    old = pd.read_csv(path)
+    pd.concat([old, df], ignore_index=True, sort=False).to_csv(path, index=False)
 
 
 def prompt_model_choice() -> str:
@@ -481,10 +574,9 @@ def main():
     if args.output_dir is None:
         args.output_dir = os.path.join(args.data_dir, "outputs")
 
-    global CLASS_NAMES
-    CLASS_NAMES = load_class_names(args.data_dir)
-    if not 0 <= args.class_index < len(CLASS_NAMES):
-        raise SystemExit(f"--class-index must be in [0, {len(CLASS_NAMES) - 1}] for this dataset")
+    class_names, normal_index = load_dataset_meta(args.data_dir)
+    if not 0 <= args.class_index < len(class_names):
+        raise SystemExit(f"--class-index must be in [0, {len(class_names) - 1}] for this dataset")
 
     if args.model is None:
         model_keys = [prompt_model_choice()] if sys.stdin.isatty() else ["rf"]
@@ -519,6 +611,7 @@ def main():
                 y_train,
                 X_val,
                 y_val,
+                n_classes=len(class_names),
                 seed=seed,
                 max_epochs=args.max_epochs,
                 patience=args.patience,
@@ -532,8 +625,13 @@ def main():
             pred_time = time.time() - start_pred
             print(f"[{run_name.upper()}] Time taken for test prediction: {pred_time:.2f} seconds")
 
-            val_metrics = evaluate_predictions(y_val, np.argmax(y_proba_val, axis=1), y_proba_val, split="val", verbose=False)
-            test_metrics = evaluate_predictions(y_test, np.argmax(y_proba_test, axis=1), y_proba_test, split="test", verbose=not args.quiet)
+            val_metrics = evaluate_predictions(
+                y_val, np.argmax(y_proba_val, axis=1), y_proba_val, class_names, normal_index, split="val", verbose=False
+            )
+            test_metrics = evaluate_predictions(
+                y_test, np.argmax(y_proba_test, axis=1), y_proba_test, class_names, normal_index,
+                split="test", verbose=not args.quiet,
+            )
 
             run_dir = os.path.join(args.output_dir, "runs", run_name, f"seed{seed}")
             record = {
@@ -579,14 +677,14 @@ def main():
                 )
                 shap_barplots(
                     model, X_train, X_test,
-                    class_names=CLASS_NAMES,
+                    class_names=class_names,
                     output_path=os.path.join(explain_dir, "shap_bar.png"),
                     precomputed=precomputed,
                 )
                 shap_beeswarmplot(
                     model, X_train, X_test,
                     class_index=args.class_index,
-                    class_names=CLASS_NAMES,
+                    class_names=class_names,
                     output_path=os.path.join(explain_dir, f"shap_beeswarm_cls{args.class_index}.png"),
                     precomputed=precomputed,
                 )
@@ -594,7 +692,7 @@ def main():
                     model, X_train, X_test,
                     instance_index=row_label,
                     class_index=args.class_index,
-                    class_names=CLASS_NAMES,
+                    class_names=class_names,
                     output_path=os.path.join(explain_dir, f"shap_waterfall_row{args.row_index}.png"),
                     precomputed=precomputed,
                 )
@@ -602,7 +700,7 @@ def main():
                     model, X_train, X_test,
                     Y_train=y_train,
                     row_index=row_label,
-                    class_names=CLASS_NAMES,
+                    class_names=class_names,
                     seed=seed,
                     output_html=os.path.join(explain_dir, f"lime_row{args.row_index}.html"),
                     output_png=os.path.join(explain_dir, f"lime_row{args.row_index}.png"),
@@ -610,7 +708,8 @@ def main():
 
     # Mean ± std summary over seeds for this invocation
     df = pd.DataFrame(invocation_rows)
-    headline = ["accuracy", "macro_f1", "weighted_f1", "mcc", "macro_auc"] + [f"{c}_recall" for c in CLASS_NAMES]
+    headline = ["accuracy", "macro_f1", "weighted_f1", "mcc", "macro_auc"] + [f"{c}_recall" for c in class_names]
+    headline += [c for c in ["bin_fnr", "bin_fpr"] if c in df.columns] + [f"{c}_fnr" for c in class_names]
     summary = df.groupby(["model", "split"])[headline].agg(["mean", "std"])
     summary.columns = [f"{m}_{s}" for m, s in summary.columns]
     summary.insert(0, "n_seeds", df.groupby(["model", "split"]).size())
@@ -620,7 +719,8 @@ def main():
     for (model_name, split), r in summary.iterrows():
         parts = " | ".join(
             f"{m}: {r[f'{m}_mean']:.4f}" + (f" ± {r[f'{m}_std']:.4f}" if r["n_seeds"] > 1 else "")
-            for m in ("macro_f1", "mcc", "macro_auc")
+            for m in ("macro_f1", "mcc", "macro_auc", "bin_fnr", "bin_fpr")
+            if f"{m}_mean" in r
         )
         print(f"{model_name:13s} [{split:4s}] n={int(r['n_seeds'])} | {parts}")
     print(f"\nSaved summary to {summary_path}; all runs appended to {results_csv}")
