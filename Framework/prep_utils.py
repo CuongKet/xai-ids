@@ -159,3 +159,116 @@ def split_scale_save(
         json.dump(meta, f, indent=2)
     print(f"Saved preprocessed datasets and meta.json to {output_dir}")
     return meta
+
+
+RESAMPLE_METHODS = ("none", "smote", "kmeans_smote")
+
+
+def resample_attacks(X, y, method: str, seed: int, *, kmeans_clusters: int = 100, k_neighbors: int = 2):
+    """Oversample every class below the largest one up to the largest class size.
+
+    Intended for the Stage 2 training split only (attack rows); never call it on validation or test data.
+    Each minority class is resampled separately from the original rows, so synthetic rows are never built
+    from other synthetic rows and a class that cannot be handled by k-Means SMOTE does not affect the others.
+
+    Per class with n rows:
+      - n < 2: random oversampling (duplicates of the single row);
+      - method "smote": SMOTE with k_neighbors = min(5, n - 1);
+      - method "kmeans_smote": k-Means SMOTE (MiniBatchKMeans with `kmeans_clusters` clusters); if it fails
+        for this class, the SMOTE rule above is used and the reason is logged.
+
+    Returns (X_out, y_out, is_synthetic, log):
+      - X_out / y_out: the original rows unchanged and first, then the synthetic rows class by class
+        (a DataFrame keeps its columns; synthetic rows get index labels after the largest original label);
+      - is_synthetic: boolean mask, True for the appended rows;
+      - log: one dict per class with n_before, n_after, method_used and fallback_reason (plus trimmed_surplus
+        when k-Means SMOTE created more rows than needed; the extra rows at the end are dropped).
+    """
+    if method not in RESAMPLE_METHODS:
+        raise ValueError(f"Unknown resampling method {method!r}; choose from {RESAMPLE_METHODS}")
+    is_frame = isinstance(X, pd.DataFrame)
+    X_arr = X.to_numpy() if is_frame else np.asarray(X)
+    y_arr = np.asarray(y)
+    if len(X_arr) != len(y_arr):
+        raise ValueError("X and y have different numbers of rows")
+    classes, counts = np.unique(y_arr, return_counts=True)
+    n_max = int(counts.max())
+
+    log = []
+    new_X, new_y = [], []
+    for cls, n in zip(classes.tolist(), counts.tolist()):
+        entry = {"class": cls, "n_before": int(n), "n_after": int(n), "method_used": "none", "fallback_reason": None}
+        log.append(entry)
+        if method == "none" or n >= n_max:
+            continue
+        target = {cls: n_max}
+        if n < 2:
+            from imblearn.over_sampling import RandomOverSampler
+
+            sampler, used = RandomOverSampler(sampling_strategy=target, random_state=seed), "random"
+            entry["fallback_reason"] = "fewer than 2 rows"
+        elif method == "kmeans_smote":
+            sampler, used = _kmeans_smote(target, seed, kmeans_clusters, k_neighbors), "kmeans_smote"
+        else:
+            sampler, used = _smote(target, seed, n), "smote"
+
+        try:
+            X_new, y_new = _synthetic_part(sampler, X_arr, y_arr)
+        except (RuntimeError, ValueError) as exc:
+            if used != "kmeans_smote":
+                raise
+            entry["fallback_reason"] = f"{type(exc).__name__}: {exc}"
+            sampler, used = _smote(target, seed, n), "smote"
+            X_new, y_new = _synthetic_part(sampler, X_arr, y_arr)
+        surplus = len(y_new) - (n_max - n)
+        if surplus > 0:  # k-Means SMOTE rounds per cluster and can create a few rows too many
+            X_new, y_new = X_new[: n_max - n], y_new[: n_max - n]
+            entry["trimmed_surplus"] = int(surplus)
+        entry["method_used"] = used
+        entry["n_after"] = int(n + len(y_new))
+        new_X.append(X_new)
+        new_y.append(y_new)
+
+    n_new = sum(len(part) for part in new_y)
+    is_synthetic = np.r_[np.zeros(len(y_arr), dtype=bool), np.ones(n_new, dtype=bool)]
+    if n_new == 0:
+        X_out = X.copy() if is_frame else X_arr.copy()
+        return X_out, y_arr.copy(), is_synthetic, log
+
+    X_syn = np.vstack(new_X).astype(X_arr.dtype, copy=False)
+    y_out = np.r_[y_arr, np.concatenate(new_y)].astype(y_arr.dtype, copy=False)
+    if is_frame:
+        start = int(X.index.max()) + 1 if len(X) and pd.api.types.is_integer_dtype(X.index) else len(X)
+        X_syn = pd.DataFrame(X_syn, columns=X.columns, index=pd.RangeIndex(start, start + n_new))
+        X_out = pd.concat([X, X_syn])
+    else:
+        X_out = np.vstack([X_arr, X_syn])
+    return X_out, y_out, is_synthetic, log
+
+
+def _smote(target, seed, n):
+    from imblearn.over_sampling import SMOTE
+
+    return SMOTE(sampling_strategy=target, k_neighbors=min(5, n - 1), random_state=seed)
+
+
+def _kmeans_smote(target, seed, n_clusters, k_neighbors):
+    from imblearn.over_sampling import KMeansSMOTE
+    from sklearn.cluster import MiniBatchKMeans
+
+    return KMeansSMOTE(
+        sampling_strategy=target,
+        kmeans_estimator=MiniBatchKMeans(n_clusters=n_clusters, n_init=3, random_state=seed),
+        k_neighbors=k_neighbors,
+        cluster_balance_threshold="auto",
+        random_state=seed,
+    )
+
+
+def _synthetic_part(sampler, X_arr, y_arr):
+    """Run one sampler and return only the rows it appended; the original rows must come back unchanged."""
+    X_res, y_res = sampler.fit_resample(X_arr, y_arr)
+    n = len(y_arr)
+    if not (np.array_equal(X_res[:n], X_arr) and np.array_equal(y_res[:n], y_arr)):
+        raise AssertionError(f"{type(sampler).__name__} did not keep the original rows first and unchanged")
+    return X_res[n:], y_res[n:]
