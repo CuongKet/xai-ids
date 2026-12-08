@@ -5,6 +5,10 @@ Normal rows are removed from train, val and test using meta.json["normal_class"]
 classes are mapped to ids 0..k-1. Only the training split is resampled. Features and scaling are the
 preprocessed files as saved: nothing is refitted here.
 
+--all-classes trains the same model on all classes including normal (single-stage comparison model).
+--save-all-proba also saves the class probabilities for every val and test row, which the two-stage
+runner (two_stage.py) combines with Stage 1.
+
 One model per process: LightGBM and PyTorch (TabNet) must not be trained in the same process on macOS,
 because their separate OpenMP runtimes can deadlock.
 
@@ -46,6 +50,14 @@ def label_map(class_names, normal_index):
         raise ValueError(f"normal_index {normal_index} out of range for {len(class_names)} classes")
     original_ids = [i for i in range(len(class_names)) if i != normal_index]
     return original_ids, [class_names[i] for i in original_ids]
+
+
+def stage2_labels(class_names, normal_index, all_classes):
+    """Return (original_ids, names, eval_normal_index) for Stage 2 (attack classes) or single-stage (all classes)."""
+    if all_classes:
+        return list(range(len(class_names))), list(class_names), normal_index
+    original_ids, names = label_map(class_names, normal_index)
+    return original_ids, names, None
 
 
 def attack_subset(X, y, normal_index, original_ids):
@@ -108,27 +120,45 @@ def main():
     parser.add_argument("--patience", type=int, default=10, help="TabNet early-stopping patience (epochs).")
     parser.add_argument("--device", default="cpu", help="TabNet device (cpu gives reproducible runs).")
     parser.add_argument("--quiet", action="store_true", help="Only print headline metrics.")
+    parser.add_argument(
+        "--all-classes", action="store_true",
+        help="Single-stage mode: train and evaluate on all classes including normal (comparison model).",
+    )
+    parser.add_argument(
+        "--save-all-proba", action="store_true",
+        help="Also save class probabilities for every val and test row (original order) for the two-stage runner.",
+    )
     args = parser.parse_args()
 
     output_dir = args.output_dir or os.path.join(args.data_dir, "outputs", "stage2")
     os.makedirs(output_dir, exist_ok=True)
-    run_name = f"{args.model}_{args.resample}"
+    run_name = f"{args.model}_{args.resample}" + ("_all" if args.all_classes else "")
 
     class_names, normal_index = load_dataset_meta(args.data_dir)
-    original_ids, attack_names = label_map(class_names, normal_index)
-    X_train, X_val, X_test, y_train, y_val, y_test = load_artifacts(args.data_dir)
-    X_train, y_train = attack_subset(X_train, y_train, normal_index, original_ids)
-    X_val, y_val = attack_subset(X_val, y_val, normal_index, original_ids)
-    X_test, y_test = attack_subset(X_test, y_test, normal_index, original_ids)
+    original_ids, attack_names, eval_normal_index = stage2_labels(class_names, normal_index, args.all_classes)
+    X_train, X_val_all, X_test_all, y_train, y_val, y_test = load_artifacts(args.data_dir)
+    if args.all_classes:
+        X_val, X_test = X_val_all, X_test_all
+    else:
+        X_train, y_train = attack_subset(X_train, y_train, normal_index, original_ids)
+        X_val, y_val = attack_subset(X_val_all, y_val, normal_index, original_ids)
+        X_test, y_test = attack_subset(X_test_all, y_test, normal_index, original_ids)
     n_classes = len(attack_names)
     train_counts = np.bincount(y_train, minlength=n_classes)
     if (train_counts == 0).any():
         empty = [attack_names[i] for i in np.flatnonzero(train_counts == 0)]
-        raise SystemExit(f"Attack classes without training rows: {empty}")
-    print(f"Stage 2 classes: {attack_names}")
-    print(f"Attack rows: train={len(y_train)} {train_counts.tolist()}, val={len(y_val)}, test={len(y_test)}")
+        raise SystemExit(f"Classes without training rows: {empty}")
+    if args.all_classes and args.resample != "none" and train_counts[normal_index] != train_counts.max():
+        raise SystemExit("Single-stage resampling expects the normal class to be the largest (it must not be oversampled).")
+    print(f"{'Single-stage' if args.all_classes else 'Stage 2'} classes: {attack_names}")
+    print(f"Rows: train={len(y_train)} {train_counts.tolist()}, val={len(y_val)}, test={len(y_test)}")
 
-    label_info = {"names": attack_names, "original_ids": original_ids, "normal_class": class_names[normal_index]}
+    label_info = {
+        "names": attack_names,
+        "original_ids": original_ids,
+        "normal_class": class_names[normal_index],
+        "all_classes": bool(args.all_classes),
+    }
     invocation_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     results_csv = os.path.join(output_dir, "results.csv")
     rows = []
@@ -154,10 +184,11 @@ def main():
         pred_time = time.time() - start_pred
 
         val_metrics = evaluate_predictions(
-            y_val, np.argmax(y_proba_val, axis=1), y_proba_val, attack_names, None, split="val", verbose=False
+            y_val, np.argmax(y_proba_val, axis=1), y_proba_val, attack_names, eval_normal_index,
+            split="val", verbose=False,
         )
         test_metrics = evaluate_predictions(
-            y_test, np.argmax(y_proba_test, axis=1), y_proba_test, attack_names, None, split="test",
+            y_test, np.argmax(y_proba_test, axis=1), y_proba_test, attack_names, eval_normal_index, split="test",
             verbose=not args.quiet,
         )
 
@@ -165,6 +196,9 @@ def main():
         os.makedirs(run_dir, exist_ok=True)
         model_path = save_model(model, args.model, run_dir)
         np.save(os.path.join(run_dir, "test_proba.npy"), y_proba_test)
+        if args.save_all_proba:
+            np.save(os.path.join(run_dir, "proba_val_all.npy"), proba_fn(X_val_all))
+            np.save(os.path.join(run_dir, "proba_test_all.npy"), proba_fn(X_test_all))
         with open(os.path.join(run_dir, "label_map.json"), "w") as f:
             json.dump(label_info, f, indent=2)
         with open(os.path.join(run_dir, "resampling_log.json"), "w") as f:
@@ -173,6 +207,7 @@ def main():
             "invocation_id": invocation_id,
             "model": run_name,
             "estimator": args.model,
+            "all_classes": bool(args.all_classes),
             "resample": args.resample,
             "seed": seed,
             "train_time_s": train_time,
