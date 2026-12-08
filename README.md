@@ -89,3 +89,30 @@ Outputs go to `<data-dir>/outputs/` with the same layout as NSL-KDD.
 ## 4. Xplique
 
 `Xplique/` requires the external `IGTD_Functions.py` module from the [IGTD repository](https://github.com/zhuyitan/IGTD) and the `xplique` package.
+
+## 5. Two-stage pipeline
+
+Stage 1 (LightGBM, normal vs attack) decides which flows raise an alert; Stage 2 (TabNet, trained on attack rows only)
+names the attack type of each alert. The alert threshold is the most sensitive one whose false-alarm rate on the
+validation split stays within `--max-fpr` (default 0.01). Resampling (`none`, `smote`, `kmeans_smote`) is applied to
+the Stage 2 training split only. Each stage runs in its own process: LightGBM and PyTorch can deadlock when used in
+one process on macOS.
+
+```bash
+# NSL-KDD without the default oversampling, so that Stage 2 resampling is the only one
+.venv/bin/python Framework/NSL_preprossing.py --oversample none --output-dir Framework/data/nsl_none
+
+# Stage 2 alone on attack rows (Stage 1 assumed perfect)
+.venv/bin/python Framework/stage2.py --data-dir Framework/data/nsl_none --model tabnet --resample kmeans_smote --seeds 42
+
+# Single-stage TabNet on all classes (comparison model)
+.venv/bin/python Framework/stage2.py --data-dir Framework/data/nsl_none --model tabnet --resample kmeans_smote --all-classes --seeds 42
+
+# Two-stage system: Stage 1, Stage 2 and their combination for each seed
+.venv/bin/python Framework/two_stage.py run --data-dir Framework/data/nsl_none --resample kmeans_smote --seeds 42 43 44 45 46
+```
+
+`two_stage.py` writes `<data-dir>/outputs/two_stage/lgbm__tabnet_<resample>/seed<seed>/{stage1,stage2,combined}/`
+(threshold, probabilities, models, metrics and an error breakdown: attacks missed by Stage 1, false alarms and the
+attack type they received, detected attacks given the wrong type) and a `results.csv` with three views per seed and
+split: `stage1`, `stage2_oracle` (true attack rows only) and `end_to_end`.
