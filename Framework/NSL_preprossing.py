@@ -30,6 +30,8 @@ from imblearn.over_sampling import RandomOverSampler
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelBinarizer, OneHotEncoder, StandardScaler
 
+from preprocessor import FittedPreprocessor, check_reproduces
+
 SEED = 42
 
 FEATURE_NAMES = [
@@ -153,6 +155,10 @@ def preprocess_nsl_kdd(
         columns=all_columns,
     )
 
+    pre = FittedPreprocessor(list(X_train_raw.columns), numeric_columns, CATEGORICAL_COLUMNS, scaler, ohe,
+                             all_columns, np.float64, dataset="NSL-KDD")
+    check_reproduces(pre, {"val": X_val_raw, "test": X_test_raw}, {"val": X_val, "test": X_test})
+
     print("Processed X_train shape:", X_train.shape)
     print("Processed X_val shape:", X_val.shape)
     print("Processed X_test shape:", X_test.shape)
@@ -197,6 +203,7 @@ def preprocess_nsl_kdd(
         out_path = os.path.join(output_dir, fname)
         with open(out_path, "wb") as fp:
             pickle.dump(obj, fp)
+    pre.save(output_dir)
     import json
     with open(os.path.join(output_dir, "meta.json"), "w") as fp:
         json.dump(
@@ -208,6 +215,7 @@ def preprocess_nsl_kdd(
                 "oversample": oversample_mode,
                 "val_size": val_size,
                 "seed": seed,
+                "preprocessor": pre.meta(),
             },
             fp,
             indent=2,

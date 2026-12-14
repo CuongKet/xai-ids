@@ -10,6 +10,7 @@ Order of operations (each step only ever fits on the training split):
   1. stratified train / val / test split (seeded)
   2. one-hot encoder (handle_unknown='ignore') and scaler fit on train, applied to val and test
   3. optional oversampling of the TRAINING split only
+The fitted scaler and encoder are saved as preprocessor.joblib (see preprocessor.py).
 """
 
 import json
@@ -22,6 +23,8 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelBinarizer, MaxAbsScaler, MinMaxScaler, OneHotEncoder, StandardScaler
+
+from preprocessor import FittedPreprocessor, check_reproduces
 
 SCALERS = {"maxabs": MaxAbsScaler, "minmax": MinMaxScaler, "standard": StandardScaler}
 
@@ -90,6 +93,7 @@ def split_scale_save(
     parts["val"] = [sc.transform(X_val_raw[numeric_cols].to_numpy(dtype=np.float64))]
     parts["test"] = [sc.transform(X_test_raw[numeric_cols].to_numpy(dtype=np.float64))]
     feature_names = list(numeric_cols)
+    ohe = None
 
     if categorical_cols:
         try:
@@ -105,6 +109,9 @@ def split_scale_save(
     X_train, X_val, X_test = (
         pd.DataFrame(np.hstack(parts[s]).astype(np.float32), columns=feature_names) for s in ("train", "val", "test")
     )
+    pre = FittedPreprocessor(list(X.columns), numeric_cols, categorical_cols, sc, ohe, feature_names, np.float32,
+                             dataset=(meta_extra or {}).get("dataset"))
+    check_reproduces(pre, {"val": X_val_raw, "test": X_test_raw}, {"val": X_val, "test": X_test})
 
     def dist(v):
         return {class_names[k]: n for k, n in sorted(Counter(v.tolist()).items())}
@@ -139,6 +146,7 @@ def split_scale_save(
     for fname, obj in artifacts.items():
         with open(os.path.join(output_dir, fname), "wb") as fp:
             pickle.dump(obj, fp, protocol=pickle.HIGHEST_PROTOCOL)
+    pre.save(output_dir)
 
     meta = {
         "class_names": list(class_names),
@@ -153,6 +161,7 @@ def split_scale_save(
         "n_train": int(len(X_train)),
         "n_val": int(len(X_val)),
         "n_test": int(len(X_test)),
+        "preprocessor": pre.meta(),
     }
     meta.update(meta_extra or {})
     with open(os.path.join(output_dir, "meta.json"), "w") as f:
