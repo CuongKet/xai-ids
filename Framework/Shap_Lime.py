@@ -401,3 +401,80 @@ def lime_plot(
         f"Saved HTML to {output_html} and plot to {output_png}"
     )
     return exp
+
+
+# ---------------------------------------------------------------- per-alert helpers (two-stage pipeline)
+
+
+def _attack_column(values, expected_value):
+    """SHAP values and base value of the attack class (index 1) for a binary model.
+
+    SHAP returns either one (n, f) array for the positive class, a list of two (n, f) arrays,
+    or an (n, f, 2) array, depending on the SHAP version.
+    """
+    base = np.atleast_1d(np.asarray(expected_value, dtype=np.float64))
+    if isinstance(values, list):
+        if len(values) != 2:
+            raise ValueError(f"Expected 2 classes from SHAP, got {len(values)}")
+        return np.asarray(values[1], dtype=np.float64), float(base[1])
+    values = np.asarray(values, dtype=np.float64)
+    if values.ndim == 3:
+        if values.shape[2] != 2:
+            raise ValueError(f"Expected 2 classes from SHAP, got shape {values.shape}")
+        return values[:, :, 1], float(base[1])
+    if values.ndim == 2:
+        return values, float(base[-1])
+    raise ValueError(f"Unexpected SHAP output shape {values.shape}")
+
+
+def tree_shap_binary(model, X, tol: float = 1e-6):
+    """Exact TreeSHAP for a binary LightGBM model, in log-odds (the model's raw score).
+
+    Uses path-dependent TreeExplainer, so no background set is needed: the trees' own
+    training cover is used. Stops if the values do not add up to the raw score.
+
+    Returns (values (n, f), base_value, info dict).
+    """
+    explainer = shap.TreeExplainer(model)
+    values, base = _attack_column(explainer.shap_values(X), explainer.expected_value)
+    raw = np.asarray(model.predict(X, raw_score=True), dtype=np.float64).reshape(-1)
+    err = float(np.abs(values.sum(axis=1) + base - raw).max()) if len(raw) else 0.0
+    if err > tol:
+        raise RuntimeError(f"TreeSHAP values do not add up to the raw score (max error {err:.2e} > {tol})")
+    return values, base, {"output": "log_odds", "explainer": "tree_path_dependent", "additivity_max_error": err}
+
+
+def lime_explainer(X_real, feature_names, class_names, seed: int = 42, max_rows: int = 5000):
+    """LIME explainer whose sampling statistics come from the given real rows only.
+
+    Rows above `max_rows` are subsampled with a fixed seed. Returns (explainer, n_rows_used).
+    """
+    X_real = X_real.to_numpy() if isinstance(X_real, pd.DataFrame) else np.asarray(X_real)
+    if len(X_real) > max_rows:
+        rng = np.random.default_rng(seed)
+        X_real = X_real[np.sort(rng.choice(len(X_real), size=max_rows, replace=False))]
+    explainer = lime.lime_tabular.LimeTabularExplainer(
+        X_real,
+        feature_names=list(feature_names),
+        class_names=list(class_names),
+        mode="classification",
+        discretize_continuous=True,
+        random_state=seed,
+    )
+    return explainer, len(X_real)
+
+
+def lime_weights(explainer, row, predict_fn, label: int, num_features: int = 10, num_samples: int = 2000,
+                 seed: int = 42):
+    """LIME weights for one row and one class, as {feature_name: weight}, by feature index (not the
+    discretised condition text). The sampler is re-seeded per row, so a row's weights do not depend
+    on which rows were explained before it."""
+    explainer.random_state = np.random.RandomState(seed)
+    if getattr(explainer, "discretizer", None) is not None:
+        explainer.discretizer.random_state = np.random.RandomState(seed)
+    exp = explainer.explain_instance(
+        np.asarray(row, dtype=np.float64), predict_fn, labels=(label,),
+        num_features=num_features, num_samples=num_samples,
+    )
+    names = explainer.feature_names
+    return {names[i]: float(w) for i, w in exp.as_map()[label]}
