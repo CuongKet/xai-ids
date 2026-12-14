@@ -148,3 +148,31 @@ caffeinate -i .venv/bin/python Framework/p4_run.py --data-dir RoEduNet-SIMARGL20
 ```
 
 An interrupted run continues from the last finished step when started again; `--force` starts over.
+
+## 7. Alert explanations
+
+`Framework/alert_explainer.py` explains every test alert of a finished two-stage run (a record that Stage 1
+flags as an attack): why it was flagged (Stage 1: TreeSHAP in log-odds for every alert, LIME on selected
+alerts) and why it got its attack type (Stage 2: TabNet attention masks for every alert, LIME on selected
+alerts). No model is retrained; the saved models are reloaded and must reproduce the saved probabilities.
+LIME statistics come from real training rows only (Stage 2: real attack rows, never resampled ones).
+
+```bash
+.venv/bin/python Framework/alert_explainer.py run \
+    --run-dir Framework/data/nsl_none/outputs/two_stage --data-dir Framework/data/nsl_none \
+    --seed 42 --alert-sample 200 --lime sample     # --lime all explains every alert with LIME (slow)
+```
+
+Outputs in `<run>/<config>/seed<seed>/alerts/`:
+- `alerts.jsonl`: one record per alert: Stage 1 P(attack), threshold, top features with SHAP values and LIME
+  weights; Stage 2 type, class probabilities, top mask features and LIME weights; the `low_stage2_confidence`
+  flag; a one-sentence summary; the true label (evaluation only).
+- `flag_eval.json`: the flag's cut-off (from validation alerts only) and its precision/recall as a false-alarm
+  warning on test, with the flag rate per attack type.
+- `false_alarms.json`: false alarms among the alerts and the attack type Stage 2 gives them.
+- `timing.json`: explanation time per alert for each method and stage.
+- `report.html`: a self-contained report for a sample of alerts (correct detections, rare classes, false
+  alarms, wrong type).
+
+Feature values are described as percentiles of the training rows (features are scaled; the original units
+are not kept). Short feature descriptions are in `Framework/feature_descriptions.json`.
