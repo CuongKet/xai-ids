@@ -235,7 +235,7 @@ def table_e2(p4_dir, out_dir, class_names, normal_index):
     return "\n".join(sections)
 
 
-def table_e3(p4_dir, out_dir, class_names, normal_index, p0_results):
+def table_e3(p4_dir, out_dir, data_dir, class_names, normal_index, p0_results):
     headline = ["macro_f1", "mcc", "macro_auc", "bin_fnr", "bin_fpr"]
     per_class = [f"{c}_{m}" for c in class_names for m in ("fnr", "support")]
     frames = []
@@ -251,8 +251,11 @@ def table_e3(p4_dir, out_dir, class_names, normal_index, p0_results):
             p0_model = json.load(f)["model"]
         p0 = p0_rows(p0_results)
         frames.append(p0[p0["model"] == p0_model].assign(system=f"P0 {p0_model}"))
-        notes.append(f"P0 reference from `{p0_results}` (chosen on validation macro-F1); it may have been trained "
-                     "on a different preprocessing of the same dataset (NSL-KDD: capped oversampling).")
+        notes.append(f"P0 reference: `{p0_model}` from `{p0_results}`, chosen on validation macro-F1.")
+        if os.path.commonpath([os.path.abspath(p0_results), os.path.abspath(data_dir)]) != os.path.abspath(data_dir):
+            notes.append("The P0 runs used a different preprocessed copy of this dataset (another data folder), so "
+                         "their training data differ from the two-stage and single-stage runs; the test rows are the "
+                         "same only if both copies use the same test split.")
     df = pd.concat(frames, sort=False)
     test = df[df["split"] == "test"]
     s = seed_stats(test, "system", [c for c in headline + per_class if c in test])
@@ -292,7 +295,7 @@ def cmd_tables(args):
     for name, fn in (
         ("E1", lambda: table_e1(args.p4_dir, out_dir)),
         ("E2", lambda: table_e2(args.p4_dir, out_dir, class_names, normal_index)),
-        ("E3", lambda: table_e3(args.p4_dir, out_dir, class_names, normal_index, args.p0_results)),
+        ("E3", lambda: table_e3(args.p4_dir, out_dir, args.data_dir, class_names, normal_index, args.p0_results)),
         ("E4", lambda: table_e4(args.p4_dir, out_dir, class_names[normal_index])),
     ):
         try:
