@@ -142,31 +142,58 @@ def load_dataset_meta(data_dir: str):
     return class_names, class_names.index(matches[0])
 
 
-def load_artifacts(data_dir: str):
-    def load(filename):
-        path = os.path.join(data_dir, filename)
-        if not os.path.exists(path):
-            raise FileNotFoundError(
-                f"Missing preprocessed file {path}. Run the dataset's preprocessing script first "
-                "(Framework/NSL_preprossing.py, CICIDS-2017/cicids_preprocessing.py or "
-                "RoEduNet-SIMARGL2021/simargl_preprocessing.py) "
-                "(re-run it if X_val.pkl / Y_val.pkl are missing: they were added with the validation split)."
-            )
-        with open(path, "rb") as f:
-            return pickle.load(f)
+def _load_split_file(data_dir: str, filename: str):
+    path = os.path.join(data_dir, filename)
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Missing preprocessed file {path}. Run the dataset's preprocessing script first "
+            "(Framework/NSL_preprossing.py, CICIDS-2017/cicids_preprocessing.py or "
+            "RoEduNet-SIMARGL2021/simargl_preprocessing.py) "
+            "(re-run it if X_val.pkl / Y_val.pkl are missing: they were added with the validation split)."
+        )
+    with open(path, "rb") as f:
+        return pickle.load(f)
 
-    X_train, X_val, X_test = load("X_train.pkl"), load("X_val.pkl"), load("X_test.pkl")
-    ys = []
-    for name in ("Y_train.pkl", "Y_val.pkl", "Y_test.pkl"):
-        y = np.asarray(load(name))
-        ys.append(np.argmax(y, axis=1) if y.ndim == 2 else y)
-    y_train, y_val, y_test = ys
+
+def load_split_labels(data_dir: str, filename: str):
+    y = np.asarray(_load_split_file(data_dir, filename))
+    return np.argmax(y, axis=1) if y.ndim == 2 else y
+
+
+def load_artifacts(data_dir: str):
+    X_train, X_val, X_test = (_load_split_file(data_dir, f) for f in ("X_train.pkl", "X_val.pkl", "X_test.pkl"))
+    y_train, y_val, y_test = (load_split_labels(data_dir, f) for f in ("Y_train.pkl", "Y_val.pkl", "Y_test.pkl"))
 
     # Guarantee identical feature order across splits
     feature_names = X_train.columns.tolist()
     X_val = X_val.reindex(columns=feature_names, fill_value=0.0)
     X_test = X_test.reindex(columns=feature_names, fill_value=0.0)
     return X_train, X_val, X_test, y_train, y_val, y_test
+
+
+def load_train_val(data_dir: str):
+    """Training and validation splits only; the test files are never opened (for tuning)."""
+    X_train, X_val = (_load_split_file(data_dir, f) for f in ("X_train.pkl", "X_val.pkl"))
+    y_train, y_val = (load_split_labels(data_dir, f) for f in ("Y_train.pkl", "Y_val.pkl"))
+    X_val = X_val.reindex(columns=X_train.columns.tolist(), fill_value=0.0)
+    return X_train, X_val, y_train, y_val
+
+
+def to_binary_labels(y, normal_index: int):
+    """Attack (1) for every class other than the normal class, normal (0) otherwise."""
+    return (np.asarray(y) != normal_index).astype(np.int64)
+
+
+BINARY_CLASS_NAMES = ["normal", "attack"]
+THRESHOLD_METRICS = ["bin_fnr", "bin_fpr", "bin_precision", "bin_recall", "bin_f1", "macro_f1", "mcc"]
+
+
+def threshold_metrics(y_bin, p_attack, threshold):
+    """Binary metrics with "attack" predicted when P(attack) >= threshold, keys prefixed with `thr_`."""
+    pred = (np.asarray(p_attack) >= threshold).astype(np.int64)
+    proba = np.column_stack([1.0 - np.asarray(p_attack), np.asarray(p_attack)])
+    m = evaluate_predictions(y_bin, pred, proba, BINARY_CLASS_NAMES, 0, split="threshold", verbose=False, report=False)
+    return {f"thr_{k}": m[k] for k in THRESHOLD_METRICS}
 
 
 def compute_top_k_anova_features(X_train: pd.DataFrame, y_train: np.ndarray, k: int = 15):
@@ -417,8 +444,9 @@ def evaluate_predictions(
     normal_index,
     split: str = "test",
     verbose: bool = True,
+    report: bool = True,
 ):
-    """Print the report and return a flat dict of metrics.
+    """Print the report and return a flat dict of metrics (`report=False` prints nothing).
 
     `class_names` defines the label ids 0..n-1. `normal_index` is the id of the normal class, or None for
     attack-only data (see `confusion_rates`).
@@ -476,12 +504,13 @@ def evaluate_predictions(
         print(classification_report(y_true, y_pred, labels=labels, target_names=class_names, zero_division=0))
         print("Confusion Matrix:")
         print(confusion)
-    print(
-        f"\n[{split.upper()}] Macro F1: {metrics['macro_f1']:.4f} | Overall MCC: {metrics['mcc']:.4f} | "
-        f"Macro AUC-ROC (prob): {metrics['macro_auc']:.4f}"
-        + (f" | Attack FNR: {metrics['bin_fnr']:.4f} | False-alarm rate: {metrics['bin_fpr']:.4f}" if "bin_fnr" in metrics else "")
-        + "\n"
-    )
+    if report:
+        print(
+            f"\n[{split.upper()}] Macro F1: {metrics['macro_f1']:.4f} | Overall MCC: {metrics['mcc']:.4f} | "
+            f"Macro AUC-ROC (prob): {metrics['macro_auc']:.4f}"
+            + (f" | Attack FNR: {metrics['bin_fnr']:.4f} | False-alarm rate: {metrics['bin_fpr']:.4f}" if "bin_fnr" in metrics else "")
+            + "\n"
+        )
     if verbose:
         print("\n".join(per_class_lines))
         print("-" * 81)
@@ -568,6 +597,12 @@ def main():
     parser.add_argument("--patience", type=int, default=10, help="Early-stopping patience (epochs) for MLP/DNN.")
     parser.add_argument("--allow-lgbm-fallback", action="store_true", help="If LightGBM cannot load, use HistGradientBoosting (saved as 'hgb_fallback').")
     parser.add_argument("--quiet", action="store_true", help="Only print headline metrics.")
+    parser.add_argument(
+        "--binary", action="store_true",
+        help="Attack-vs-normal mode (Stage 1 comparison): labels are derived from meta.json['normal_class'] and an "
+        "alert threshold is chosen on validation under --max-fpr.",
+    )
+    parser.add_argument("--max-fpr", type=float, default=0.01, help="With --binary: false-alarm budget on validation.")
     args = parser.parse_args()
 
     seeds = args.seeds or [args.seed]
@@ -575,6 +610,12 @@ def main():
         args.output_dir = os.path.join(args.data_dir, "outputs")
 
     class_names, normal_index = load_dataset_meta(args.data_dir)
+    original_normal_index = normal_index
+    if args.binary:
+        # Imported here: two_stage imports this module at load time.
+        from two_stage import select_threshold
+
+        class_names, normal_index = list(BINARY_CLASS_NAMES), 0
     if not 0 <= args.class_index < len(class_names):
         raise SystemExit(f"--class-index must be in [0, {len(class_names) - 1}] for this dataset")
 
@@ -590,6 +631,9 @@ def main():
 
     set_seed(seeds[0])
     X_train, X_val, X_test, y_train, y_val, y_test = load_artifacts(args.data_dir)
+    if args.binary:
+        y_train, y_val, y_test = (to_binary_labels(y, original_normal_index) for y in (y_train, y_val, y_test))
+        print(f"Binary labels: attack rows train={int(y_train.sum())}, val={int(y_val.sum())}, test={int(y_test.sum())}")
     print(f"Loaded splits: train={X_train.shape}, val={X_val.shape}, test={X_test.shape}")
     if not 0 <= args.row_index < len(X_test):
         raise SystemExit(f"--row-index must be in [0, {len(X_test) - 1}]")
@@ -633,6 +677,32 @@ def main():
                 split="test", verbose=not args.quiet,
             )
 
+            extra_rows = {"val": {}, "test": {}}
+            binary_record = {}
+            if args.binary:
+                thr = select_threshold(y_val, y_proba_val[:, 1], args.max_fpr)
+                pred_ms_per_1k = 1000.0 * 1000.0 * pred_time / max(len(X_test), 1)
+                for split, y_s, p_s in (("val", y_val, y_proba_val), ("test", y_test, y_proba_test)):
+                    extra_rows[split] = {
+                        "threshold": thr["threshold"],
+                        "threshold_rule": thr["rule"],
+                        "max_fpr": args.max_fpr,
+                        "pred_ms_per_1k": pred_ms_per_1k,
+                        **threshold_metrics(y_s, p_s[:, 1], thr["threshold"]),
+                    }
+                print(
+                    f"[{run_name.upper()}] threshold {thr['threshold']:.6g} ({thr['rule']}) | "
+                    f"val FNR {extra_rows['val']['thr_bin_fnr']:.4f} FPR {extra_rows['val']['thr_bin_fpr']:.4f} | "
+                    f"test FNR {extra_rows['test']['thr_bin_fnr']:.4f} FPR {extra_rows['test']['thr_bin_fpr']:.4f}"
+                )
+                binary_record = {
+                    "binary": True,
+                    "threshold": thr,
+                    "pred_ms_per_1k": pred_ms_per_1k,
+                    "val_at_threshold": extra_rows["val"],
+                    "test_at_threshold": extra_rows["test"],
+                }
+
             run_dir = os.path.join(args.output_dir, "runs", run_name, f"seed{seed}")
             record = {
                 "invocation_id": invocation_id,
@@ -647,6 +717,7 @@ def main():
                 "n_test": int(len(X_test)),
                 "val": val_metrics,
                 "test": test_metrics,
+                **binary_record,
             }
             save_run(model, run_name, seed, run_dir, record, y_proba_test)
 
@@ -659,6 +730,7 @@ def main():
                     "train_time_s": round(train_time, 3),
                 }
                 row.update({k: v for k, v in m.items() if k != "confusion_matrix"})
+                row.update(extra_rows[split])
                 invocation_rows.append(row)
             append_results_csv(results_csv, invocation_rows[-2:])
 
@@ -710,6 +782,7 @@ def main():
     df = pd.DataFrame(invocation_rows)
     headline = ["accuracy", "macro_f1", "weighted_f1", "mcc", "macro_auc"] + [f"{c}_recall" for c in class_names]
     headline += [c for c in ["bin_fnr", "bin_fpr"] if c in df.columns] + [f"{c}_fnr" for c in class_names]
+    headline += [c for c in ["thr_bin_fnr", "thr_bin_fpr", "thr_bin_f1", "pred_ms_per_1k"] if c in df.columns]
     summary = df.groupby(["model", "split"])[headline].agg(["mean", "std"])
     summary.columns = [f"{m}_{s}" for m, s in summary.columns]
     summary.insert(0, "n_seeds", df.groupby(["model", "split"]).size())
@@ -719,7 +792,7 @@ def main():
     for (model_name, split), r in summary.iterrows():
         parts = " | ".join(
             f"{m}: {r[f'{m}_mean']:.4f}" + (f" ± {r[f'{m}_std']:.4f}" if r["n_seeds"] > 1 else "")
-            for m in ("macro_f1", "mcc", "macro_auc", "bin_fnr", "bin_fpr")
+            for m in ("macro_f1", "mcc", "macro_auc", "bin_fnr", "bin_fpr", "thr_bin_fnr", "thr_bin_fpr")
             if f"{m}_mean" in r
         )
         print(f"{model_name:13s} [{split:4s}] n={int(r['n_seeds'])} | {parts}")
