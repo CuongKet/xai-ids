@@ -176,3 +176,28 @@ Outputs in `<run>/<config>/seed<seed>/alerts/`:
 
 Feature values are described as percentiles of the training rows (features are scaled; the original units
 are not kept). Short feature descriptions are in `Framework/feature_descriptions.json`.
+
+## 8. Explanation quality
+
+`Framework/xai_metrics.py` measures the alert explanations of finished runs (after `alert_explainer.py`, for
+every seed to include) on a seeded sample of real test alerts per true class (default 50, plus 50 false alarms):
+
+- **faithfulness:** each method's top 1/3/5 features are set to the median of the real training rows and the
+  drop of the explained output is compared with 10 random feature sets of the same size;
+- **agreement:** top-5 Jaccard and Spearman correlation of |attribution| between methods of the same stage;
+- **stability:** noisy copies of each alert (1 % of the training std; binary and constant columns unchanged),
+  LIME with several sampler seeds, and the same test rows explained by models trained with different seeds;
+- **time per alert** for each method, and the **top features per attack type**.
+
+Methods: Stage 1 TreeSHAP and LIME; Stage 2 TabNet masks, LIME and KernelSHAP (sample only; background from
+real attack training rows).
+
+```bash
+.venv/bin/python Framework/xai_metrics.py run \
+    --run-dir Framework/data/nsl_none/outputs/two_stage --data-dir Framework/data/nsl_none
+# optional: --paper-features <json>  ({attack type: [feature names]}) adds an overlap column to the top features
+```
+
+Outputs: per seed `<seed dir>/xai/` (`faithfulness.csv`, `agreement.csv`, `stability.csv`, `timing.csv`,
+`global_top_features.csv`); over seeds `<config dir>/xai_summary/` (mean ± std over seeds, stability across
+seeds, `tables.md`).
