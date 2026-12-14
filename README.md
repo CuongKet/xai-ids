@@ -86,6 +86,30 @@ why their numbers should not be used).
 
 Outputs go to `<data-dir>/outputs/` with the same layout as NSL-KDD.
 
+### Saved preprocessing
+
+All three preprocessing scripts also save the fitted scaler and one-hot encoder as `<data-dir>/preprocessor.joblib`
+(fit on the training split, before any oversampling) and record it under `meta.json["preprocessor"]`. Before saving,
+each script checks that the saved object reproduces its validation and test splits exactly.
+
+```python
+from preprocessor import FittedPreprocessor          # Framework/ on sys.path
+pre = FittedPreprocessor.load("Framework/data/nsl_none")
+X = pre.transform(raw_flows)   # raw columns -> model features (same names, order, dtype as X_*.pkl)
+raw = pre.raw_numeric(X)       # numeric model features -> raw units
+```
+
+`transform` raises on missing input columns and on inf/NaN numeric values (such rows are dropped from the training
+data, so they cannot be scored); categorical values not seen in training are encoded as all zeros and counted. It
+does not clean raw data (label mapping, deduplication).
+
+To check that a fresh preprocessing run gives the same splits as an existing data directory:
+
+```bash
+.venv/bin/python Framework/NSL_preprossing.py --oversample none --output-dir /tmp/nsl_none
+.venv/bin/python Framework/preprocessor.py compare --a Framework/data/nsl_none --b /tmp/nsl_none
+```
+
 ## 4. Xplique
 
 `Xplique/` requires the external `IGTD_Functions.py` module from the [IGTD repository](https://github.com/zhuyitan/IGTD) and the `xplique` package.
