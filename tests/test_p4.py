@@ -26,8 +26,8 @@ from All_models import (  # noqa: E402
 )
 from p4_report import choose_e1, choose_e2, choose_p0, latest_rows, tie_set  # noqa: E402
 from p4_tune import DEFAULT_CONFIG, _tabnet_params, grid_configs, load_tuning_data, pick_best  # noqa: E402
-from prep_utils import resample_attacks  # noqa: E402
-from stage2 import resample_target  # noqa: E402
+from prep_utils import resample_attacks, resample_with_normal  # noqa: E402
+from stage2 import attack_subset  # noqa: E402
 from threshold_sweep import find_config_dir, rare_attack_classes, sweep_seed  # noqa: E402
 from two_stage import binary_rates, compose, select_threshold  # noqa: E402
 
@@ -70,24 +70,41 @@ def test_two_stage_script_starts():
 # ---------------------------------------------------------------- resampling target
 
 
-def test_resample_target_count():
+def _imbalanced(normal_index):
     rng = np.random.default_rng(0)
-    y = np.array([0] * 50 + [1] * 20 + [2] * 6)
-    X = pd.DataFrame(rng.normal(size=(len(y), 3)), columns=["a", "b", "c"])
-    X_out, y_out, syn, log = resample_attacks(X, y, "smote", seed=0, target_count=20)
-    counts = np.bincount(y_out)
-    assert counts.tolist() == [50, 20, 20]  # class 0 above the target is untouched
-    pd.testing.assert_frame_equal(X_out.iloc[: len(y)], X)
+    sizes = {normal_index: 300, **{c: n for c, n in zip([c for c in range(4) if c != normal_index], [60, 20, 8])}}
+    y = np.concatenate([[c] * n for c, n in sorted(sizes.items())])
+    X = pd.DataFrame(rng.normal(size=(len(y), 3)) + y[:, None], columns=["a", "b", "c"],
+                     index=rng.permutation(len(y)) + 1000)
+    return X, y
+
+
+@pytest.mark.parametrize("method", ["smote", "kmeans_smote"])
+@pytest.mark.parametrize("normal_index", [0, 2])
+def test_single_stage_resampling_uses_attack_rows_only(method, normal_index):
+    X, y = _imbalanced(normal_index)
+    X_out, y_out, syn, log = resample_with_normal(X, y, normal_index, method, seed=3, kmeans_clusters=4)
+    counts = np.bincount(y_out, minlength=4)
+    assert counts[normal_index] == 300  # normal rows never resampled
+    assert all(counts[c] == 60 for c in range(4) if c != normal_index)  # largest attack class
+    pd.testing.assert_frame_equal(X_out.iloc[: len(y)], X)  # originals first and unchanged
     assert not syn[: len(y)].any() and syn[len(y):].all()
-    assert {e["class"]: e["n_after"] for e in log} == {0: 50, 1: 20, 2: 20}
-    _, y_default, _, _ = resample_attacks(X, y, "smote", seed=0)
-    assert np.bincount(y_default).tolist() == [50, 50, 50]
+    assert not X_out.index.duplicated().any()
+    assert [e["class"] for e in log] == [0, 1, 2, 3]
+
+    # the synthetic rows are exactly those Stage 2 creates from the same attack rows
+    ids = [c for c in range(4) if c != normal_index]
+    X_att, y_att = attack_subset(X, y, normal_index, ids)
+    Xs, ys, syn2, _ = resample_attacks(X_att, y_att, method, seed=3, kmeans_clusters=4)
+    np.testing.assert_array_equal(X_out[syn].to_numpy(), Xs[syn2].to_numpy())
+    np.testing.assert_array_equal(y_out[syn], np.asarray(ids)[ys[syn2]])
 
 
-def test_single_stage_target_is_largest_attack_class():
-    assert resample_target([500, 40, 7], normal_index=0, all_classes=True) == 40
-    assert resample_target([40, 7, 500], normal_index=2, all_classes=True) == 40
-    assert resample_target([40, 7], normal_index=None, all_classes=False) is None
+def test_single_stage_resampling_none_is_identity():
+    X, y = _imbalanced(0)
+    X_out, y_out, syn, _ = resample_with_normal(X, y, 0, "none", seed=0)
+    pd.testing.assert_frame_equal(X_out, X)
+    assert (y_out == y).all() and not syn.any()
 
 
 # ---------------------------------------------------------------- E4 sweep

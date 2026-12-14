@@ -128,7 +128,7 @@ writes everything to `<data-dir>/outputs/p4/`. Every choice between experiments 
   (`p4_tune.py`; the test files are not read), then TabNet × {none, SMOTE, k-Means SMOTE} with the chosen
   settings and a LightGBM baseline, on attack rows only.
 - **E3** (`e3/`): the two-stage system with the best E2 setup against single-stage TabNet with the same setup
-  (`stage2.py --all-classes`; attack classes are raised to the size of the largest attack class) and the best
+  (`stage2.py --all-classes`; its synthetic attack rows are made from the attack rows only, as for Stage 2) and the best
   single-stage model of the earlier benchmark.
 - **E4** (`e4/`): Stage 1 threshold sweep over false-alarm budgets on the saved E3 probabilities
   (`threshold_sweep.py`, no retraining).

@@ -164,13 +164,8 @@ def split_scale_save(
 RESAMPLE_METHODS = ("none", "smote", "kmeans_smote")
 
 
-def resample_attacks(
-    X, y, method: str, seed: int, *, kmeans_clusters: int = 100, k_neighbors: int = 2, target_count=None
-):
-    """Oversample every class below the target size up to the target size.
-
-    The target is the largest class size by default; `target_count` sets it explicitly (classes at or above it
-    are left unchanged, e.g. the normal class when attacks are raised to the largest attack class).
+def resample_attacks(X, y, method: str, seed: int, *, kmeans_clusters: int = 100, k_neighbors: int = 2):
+    """Oversample every class below the largest one up to the largest class size.
 
     Intended for the Stage 2 training split only (attack rows); never call it on validation or test data.
     Each minority class is resampled separately from the original rows, so synthetic rows are never built
@@ -197,9 +192,7 @@ def resample_attacks(
     if len(X_arr) != len(y_arr):
         raise ValueError("X and y have different numbers of rows")
     classes, counts = np.unique(y_arr, return_counts=True)
-    n_max = int(counts.max()) if target_count is None else int(target_count)
-    if n_max < 1:
-        raise ValueError(f"target_count must be at least 1, got {target_count}")
+    n_max = int(counts.max())
 
     log = []
     new_X, new_y = [], []
@@ -250,6 +243,37 @@ def resample_attacks(
         X_out = pd.concat([X, X_syn])
     else:
         X_out = np.vstack([X_arr, X_syn])
+    return X_out, y_out, is_synthetic, log
+
+
+def resample_with_normal(X, y, normal_index, method: str, seed: int, *, kmeans_clusters: int = 100):
+    """Resampling for a model trained on all classes (single-stage comparison model).
+
+    The synthetic rows are made from the attack rows only, exactly as for Stage 2 (`resample_attacks` on the
+    attack rows: every attack class is raised to the size of the largest attack class), and appended to the
+    full training split. The normal rows are never resampled and do not take part in the clustering, so the
+    synthetic attack rows are the same as those Stage 2 trains on.
+
+    Returns (X_out, y_out, is_synthetic, log) as `resample_attacks`, with every original row first.
+    """
+    y_arr = np.asarray(y)
+    attack = y_arr != normal_index
+    is_frame = isinstance(X, pd.DataFrame)
+    X_att = X[attack] if is_frame else np.asarray(X)[attack]
+    X_res, y_res, syn, log = resample_attacks(X_att, y_arr[attack], method, seed, kmeans_clusters=kmeans_clusters)
+    n_normal = int((~attack).sum())
+    log = [{"class": normal_index, "n_before": n_normal, "n_after": n_normal, "method_used": "none",
+            "fallback_reason": None}] + log
+    log.sort(key=lambda e: e["class"])
+    is_synthetic = np.r_[np.zeros(len(y_arr), dtype=bool), np.ones(int(syn.sum()), dtype=bool)]
+    y_out = np.r_[y_arr, y_res[syn]].astype(y_arr.dtype, copy=False)
+    if is_frame:
+        X_syn = X_res[syn]
+        start = int(X.index.max()) + 1 if len(X) and pd.api.types.is_integer_dtype(X.index) else len(X)
+        X_syn = X_syn.set_axis(pd.RangeIndex(start, start + len(X_syn)), axis=0)
+        X_out = pd.concat([X, X_syn])
+    else:
+        X_out = np.vstack([np.asarray(X), X_res[syn]])
     return X_out, y_out, is_synthetic, log
 
 

@@ -6,8 +6,8 @@ classes are mapped to ids 0..k-1. Only the training split is resampled. Features
 preprocessed files as saved: nothing is refitted here.
 
 --all-classes trains the same model on all classes including normal (single-stage comparison model); with
-resampling, attack classes are raised to the size of the largest attack class (the same target as Stage 2)
-and the normal class is left unchanged.
+resampling, the synthetic attack rows are made from the attack rows only, exactly as for Stage 2 (each attack
+class raised to the size of the largest attack class), and the normal class is left unchanged.
 --params reads tuned TabNet settings (and optionally `kmeans_clusters`) from a JSON file.
 --save-all-proba also saves the class probabilities for every val and test row, which the two-stage
 runner (two_stage.py) combines with Stage 1.
@@ -42,7 +42,7 @@ from All_models import (  # noqa: E402
     load_artifacts,
     load_dataset_meta,
 )
-from prep_utils import RESAMPLE_METHODS, resample_attacks  # noqa: E402
+from prep_utils import RESAMPLE_METHODS, resample_attacks, resample_with_normal  # noqa: E402
 
 STAGE2_MODELS = ("tabnet", "lgbm")
 DEFAULT_KMEANS_CLUSTERS = 100
@@ -67,14 +67,6 @@ def load_params(path):
     if unknown:
         raise SystemExit(f"{path}: unknown parameters {unknown}; allowed: {sorted(allowed)} and kmeans_clusters")
     return params, (int(kmeans_clusters) if kmeans_clusters is not None else None)
-
-
-def resample_target(train_counts, normal_index, all_classes):
-    """Target class size for resampling: the largest attack class (None = largest class, Stage 2 default)."""
-    if not all_classes:
-        return None
-    attack_counts = [int(c) for i, c in enumerate(train_counts) if i != normal_index]
-    return max(attack_counts)
 
 
 def label_map(class_names, normal_index):
@@ -201,7 +193,6 @@ def main():
         raise SystemExit(f"Classes without training rows: {empty}")
     if args.all_classes and args.resample != "none" and train_counts[normal_index] != train_counts.max():
         raise SystemExit("Single-stage resampling expects the normal class to be the largest (it must not be oversampled).")
-    target_count = resample_target(train_counts, normal_index, args.all_classes)
     print(f"{'Single-stage' if args.all_classes else 'Stage 2'} classes: {attack_names}")
     print(f"Rows: train={len(y_train)} {train_counts.tolist()}, val={len(y_val)}, test={len(y_test)}")
 
@@ -219,9 +210,14 @@ def main():
         print(f"\n==================== Stage 2: {run_name.upper()} | seed={seed} ====================")
         random.seed(seed)
         np.random.seed(seed)
-        X_res, y_res, is_synthetic, resampling_log = resample_attacks(
-            X_train, y_train, args.resample, seed, kmeans_clusters=args.kmeans_clusters, target_count=target_count
-        )
+        if args.all_classes:
+            X_res, y_res, is_synthetic, resampling_log = resample_with_normal(
+                X_train, y_train, normal_index, args.resample, seed, kmeans_clusters=args.kmeans_clusters
+            )
+        else:
+            X_res, y_res, is_synthetic, resampling_log = resample_attacks(
+                X_train, y_train, args.resample, seed, kmeans_clusters=args.kmeans_clusters
+            )
         for entry in resampling_log:
             entry["class_name"] = attack_names[entry["class"]]
             print(
@@ -261,7 +257,7 @@ def main():
                     "method": args.resample,
                     "seed": seed,
                     "kmeans_clusters": args.kmeans_clusters,
-                    "target_count": target_count,
+                    "synthetic_from": "attack rows only",
                     "classes": resampling_log,
                 },
                 f,
