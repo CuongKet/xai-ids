@@ -478,3 +478,36 @@ def lime_weights(explainer, row, predict_fn, label: int, num_features: int = 10,
     )
     names = explainer.feature_names
     return {names[i]: float(w) for i, w in exp.as_map()[label]}
+
+
+def kmeans_background(X_real, k: int = 20, max_rows: int = 2000, seed: int = 42):
+    """k-means summary of real rows for KernelSHAP; rows above `max_rows` are subsampled with a fixed seed."""
+    X = X_real.to_numpy(dtype=np.float64) if isinstance(X_real, pd.DataFrame) else np.asarray(X_real, dtype=np.float64)
+    if len(X) > max_rows:
+        X = X[np.sort(np.random.default_rng(seed).choice(len(X), size=max_rows, replace=False))]
+    return shap.kmeans(X, min(k, len(X)))
+
+
+def kernel_shap_column(predict_fn, X_rows, columns, background, row_seeds, nsamples="auto"):
+    """KernelSHAP of one output column per row: row i explains column `columns[i]` of `predict_fn`.
+
+    KernelExplainer draws its coalitions from NumPy's global generator, so it is seeded with
+    `row_seeds[i]` right before each row (a row's values do not depend on the other rows) and the
+    previous global state is restored afterwards. Returns (values (n, f), base values (n,), seconds per row).
+    """
+    X_rows = np.asarray(X_rows, dtype=np.float64)
+    values = np.zeros_like(X_rows)
+    bases = np.zeros(len(X_rows))
+    seconds = []
+    state = np.random.get_state()
+    try:
+        for i, (row, col) in enumerate(zip(X_rows, columns)):
+            start = time.time()
+            np.random.seed(int(row_seeds[i]) % (2 ** 32))
+            explainer = shap.KernelExplainer(lambda Z, c=int(col): np.asarray(predict_fn(Z))[:, c], background)
+            values[i] = np.asarray(explainer.shap_values(row.reshape(1, -1), nsamples=nsamples, silent=True)).reshape(-1)
+            bases[i] = float(np.atleast_1d(explainer.expected_value)[0])
+            seconds.append(time.time() - start)
+    finally:
+        np.random.set_state(state)
+    return values, bases, seconds
