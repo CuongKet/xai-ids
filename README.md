@@ -116,3 +116,35 @@ one process on macOS.
 (threshold, probabilities, models, metrics and an error breakdown: attacks missed by Stage 1, false alarms and the
 attack type they received, detected attacks given the wrong type) and a `results.csv` with three views per seed and
 split: `stage1`, `stage2_oracle` (true attack rows only) and `end_to_end`.
+
+## 6. Experiments E1–E4
+
+`Framework/p4_run.py` runs the four detection experiments for one dataset, each step in its own process, and
+writes everything to `<data-dir>/outputs/p4/`. Every choice between experiments is made on the validation split:
+
+- **E1** (`e1/`): the 7 models on attack-vs-normal labels (`All_models.py --binary`), with metrics at 0.5 and at
+  the validation-chosen alert threshold (`--max-fpr`), training time and prediction time per 1,000 rows.
+- **E2** (`e2_tune/`, `e2/`): TabNet settings searched on the validation split for each resampling option
+  (`p4_tune.py`; the test files are not read), then TabNet × {none, SMOTE, k-Means SMOTE} with the chosen
+  settings and a LightGBM baseline, on attack rows only.
+- **E3** (`e3/`): the two-stage system with the best E2 setup against single-stage TabNet with the same setup
+  (`stage2.py --all-classes`; attack classes are raised to the size of the largest attack class) and the best
+  single-stage model of the earlier benchmark.
+- **E4** (`e4/`): Stage 1 threshold sweep over false-alarm budgets on the saved E3 probabilities
+  (`threshold_sweep.py`, no retraining).
+- **Report** (`report/`): `tables.md` + CSV tables (mean ± std, class sizes) and E3 confusion matrices
+  (`p4_report.py`).
+
+```bash
+# Quick end-to-end check (1 seed, 2 epochs, small search) into <data-dir>/outputs/p4_smoke
+.venv/bin/python Framework/p4_run.py --data-dir Framework/data/nsl_none --smoke --e1-models lgbm \
+    --p0-results Framework/outputs/p0_baseline_v2/results.csv
+
+# Full runs (5 seeds); commit first: the code version is recorded and checked when a run is resumed
+caffeinate -i .venv/bin/python Framework/p4_run.py --data-dir Framework/data/nsl_none \
+    --p0-results Framework/outputs/p0_baseline_v2/results.csv
+caffeinate -i .venv/bin/python Framework/p4_run.py --data-dir CICIDS-2017/data/top
+caffeinate -i .venv/bin/python Framework/p4_run.py --data-dir RoEduNet-SIMARGL2021/data/top
+```
+
+An interrupted run continues from the last finished step when started again; `--force` starts over.
