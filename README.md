@@ -187,6 +187,8 @@ every seed to include) on a seeded sample of real test alerts per true class (de
 - **agreement:** top-5 Jaccard and Spearman correlation of |attribution| between methods of the same stage;
 - **stability:** noisy copies of each alert (1 % of the training std; binary and constant columns unchanged),
   LIME with several sampler seeds, and the same test rows explained by models trained with different seeds;
+  for noisy copies the tables also give the Jaccard over the copies that keep the original decision, since a
+  copy that crosses the alert threshold or changes type is explained for a different decision;
 - **time per alert** for each method, and the **top features per attack type**.
 
 Methods: Stage 1 TreeSHAP and LIME; Stage 2 TabNet masks, LIME and KernelSHAP (sample only; background from
@@ -200,4 +202,5 @@ real attack training rows).
 
 Outputs: per seed `<seed dir>/xai/` (`faithfulness.csv`, `agreement.csv`, `stability.csv`, `timing.csv`,
 `global_top_features.csv`); over seeds `<config dir>/xai_summary/` (mean ± std over seeds, stability across
-seeds, `tables.md`).
+seeds, `tables.md`). `tables.md` also states what each stage predicts for the deletion reference row: when the reference is
+itself predicted as an attack type, deletion says little about alerts of that type.

@@ -368,18 +368,20 @@ def cmd_stage1(args):
                            st["lime_num_samples"], seeds)[0]
 
     thr = run["threshold"]
+    reference = np.median(X_train.to_numpy(dtype=np.float64), axis=0)
     records = evaluate_stage(
         "stage1", X_rows, explain_fn,
         predict_fn=lambda Z, owner: proba(Z)[:, 1],
         decision_fn=lambda Z, owner: proba(Z)[:, 1] >= thr,
         attrs=attrs, signed=STAGE_METHODS["stage1"], sample=sample,
-        reference=np.median(X_train.to_numpy(dtype=np.float64), axis=0),
+        reference=reference,
         std=X_train.to_numpy(dtype=np.float64).std(axis=0),
         fixed=fixed_columns(X_train.to_numpy()), base_seed=args.seed, slow={"lime"},
     )
     p5 = load_json(os.path.join(paths["alerts"], "stage1_timing.json"))
     timings = {"treeshap": {"per_alert_s": p5["shap"]["per_alert_s"], "per_alert_from_batch": True},
-               "lime": {"seconds": lime_secs, "statistics_rows": n_rows}, "proba_check_max_diff": diff}
+               "lime": {"seconds": lime_secs, "statistics_rows": n_rows}, "proba_check_max_diff": diff,
+               "reference_prediction": {"p_attack": float(proba(reference[None, :])[0, 1]), "threshold": float(thr)}}
     write_stage_outputs(paths, "stage1", records, attrs, timings)
     print(f"[STAGE1] {len(pos)} alerts | {len(records)} records | LIME mean {np.mean(lime_secs):.3f}s | proba check {diff:.1e}")
 
@@ -435,9 +437,10 @@ def cmd_stage2(args):
     def decision_fn(Z, owner):
         return np.argmax(model.predict_proba(np.asarray(Z, dtype=np.float64)), axis=1) == target[np.asarray(owner)]
 
+    reference = np.median(X_attack, axis=0)
     records = evaluate_stage(
         "stage2", X_rows, explain_fn, predict_fn, decision_fn, attrs=attrs, signed=STAGE_METHODS["stage2"],
-        sample=sample, reference=np.median(X_attack, axis=0), std=X_attack.std(axis=0),
+        sample=sample, reference=reference, std=X_attack.std(axis=0),
         fixed=fixed_columns(X_attack), base_seed=args.seed, slow={"lime", "kernelshap"},
     )
     p5 = load_json(os.path.join(paths["alerts"], "stage2_timing.json"))
@@ -446,7 +449,9 @@ def cmd_stage2(args):
                "kernelshap": {"seconds": ks_secs, "background": f"k-means {st['kernel_k']} of <= {st['kernel_max_rows']} "
                                                               "real attack training rows",
                               "nsamples": st["kernel_nsamples"]},
-               "proba_check_max_diff": diff}
+               "proba_check_max_diff": diff,
+               "reference_prediction": {"proba": {str(name): float(p) for name, p in
+                                                  zip(run["attack_names"], model.predict_proba(reference[None, :])[0])}}}
     write_stage_outputs(paths, "stage2", records, attrs, timings)
     print(f"[STAGE2] {len(pos)} alerts | {len(records)} records | LIME mean {np.mean(lime_secs):.3f}s | "
           f"KernelSHAP mean {np.mean(ks_secs):.3f}s | proba check {diff:.1e}")
@@ -489,6 +494,9 @@ def stability_table(rec):
                "n_alerts": int(d["row_position"].nunique()), "n_pairs": int(len(d)), "jaccard_mean": m, "jaccard_std": s}
         if "decision_unchanged" in d and d["decision_unchanged"].notna().any():
             row["decision_unchanged"] = float(d["decision_unchanged"].mean())
+            keep = (d["decision_unchanged"] == 1.0).to_numpy()
+            row["n_same_decision"] = int(keep.sum())
+            row["jaccard_same_decision"] = float(d["value"][keep].mean()) if keep.any() else float("nan")
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -496,7 +504,7 @@ def stability_table(rec):
 def timing_rows(stage, timing):
     rows = []
     for method, t in timing.items():
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or not ("seconds" in t or "per_alert_s" in t):
             continue
         if "seconds" in t:
             s = np.asarray(t["seconds"], dtype=np.float64)
@@ -596,6 +604,40 @@ def across_seed_stability(seed_paths, y_test, class_names, normal_index):
     return pd.DataFrame(rows)
 
 
+def reference_notes(preds):
+    """Notes on what the models predict for the deletion reference row.
+
+    preds: {seed: {"stage1": {"p_attack", "threshold"}, "stage2": {"proba": {type: p}}}} (either stage may be missing).
+    """
+    seeds = sorted(preds)
+    notes = []
+    s1 = [(s, preds[s]["stage1"]) for s in seeds if preds[s].get("stage1")]
+    if s1:
+        ps = ", ".join(f"{r['p_attack']:.3f}" for _, r in s1)
+        above = [s for s, r in s1 if r["p_attack"] >= r["threshold"]]
+        state = ("above the alert threshold in every seed" if len(above) == len(s1) else
+                 "below the alert threshold in every seed" if not above else
+                 f"above the alert threshold in seeds {above}")
+        notes.append(f"Stage 1 deletion reference: p(attack) = {ps} over seeds {[s for s, _ in s1]}, {state}.")
+    s2 = []
+    for s in seeds:
+        proba = (preds[s].get("stage2") or {}).get("proba")
+        if proba:
+            name = max(proba, key=proba.get)
+            s2.append((s, name, proba[name]))
+    if any(p >= 0.5 for _, _, p in s2):
+        names = {n for _, n, _ in s2}
+        if len(names) == 1:
+            ps = ", ".join(f"{p:.3f}" for _, _, p in s2)
+            notes.append(f"Stage 2 deletion reference is predicted as {names.pop()} (p = {ps} over seeds "
+                         f"{[s for s, _, _ in s2]}); deletion is not informative for alerts of that type.")
+        else:
+            per = "; ".join(f"seed {s}: {n} {p:.3f}" for s, n, p in s2)
+            notes.append(f"Stage 2 deletion reference is predicted as an attack type ({per}); deletion is not "
+                         "informative for alerts of the predicted type.")
+    return notes
+
+
 def identical_stage1(seed_paths):
     """True when every seed's saved Stage 1 test probabilities are identical."""
     arrays = [load_run_arrays(p)["p_test"] for p in seed_paths.values()]
@@ -652,9 +694,10 @@ def cmd_summary(args):
     faith = over_seeds(tables["faithfulness"], ["stage", "method", "k", "group"],
                        ["drop_mean", "random_drop_mean", "drop_minus_random", "share_better_than_random"], "n")
     agree = over_seeds(tables["agreement"], ["stage", "pair", "group"], ["jaccard_mean", "spearman_mean"], "n")
+    stab_cols = pd.concat(tables["stability"].values()).columns
     stab = over_seeds(tables["stability"], ["stage", "kind", "method", "group"],
-                      ["jaccard_mean"] + (["decision_unchanged"] if "decision_unchanged" in
-                                          pd.concat(tables["stability"].values()).columns else []), "n_alerts")
+                      ["jaccard_mean"] + [c for c in ("decision_unchanged", "jaccard_same_decision", "n_same_decision")
+                                          if c in stab_cols], "n_alerts")
     timing = over_seeds({s: t.fillna({"n": 0}) for s, t in tables["timing"].items()}, ["stage", "method"],
                         ["mean_s", "median_s", "p95_s"], "n")
     across = across_seed_stability(seed_paths, y_test, class_names, normal_index)
@@ -677,6 +720,14 @@ def cmd_summary(args):
     md += ["## Faithfulness (deletion of the top 3 features)", "",
            markdown(f5, ["stage", "method", "group", "drop_mean", "random_drop_mean", "share_better_than_random"],
                     ["Stage", "Method", "Group", "Output drop", "Random drop", "Share > random"]), ""]
+    preds = {}
+    for s, p in seed_paths.items():
+        for stage in ("stage1", "stage2"):
+            ref = load_json(os.path.join(p["xai"], f"{stage}_timing.json")).get("reference_prediction")
+            if ref:
+                preds.setdefault(s, {})[stage] = ref
+    for note in reference_notes(preds):
+        md += [note, ""]
     fa = faith[faith.group == "all"].copy()
     fa["k"] = fa["k"].astype(int)
     fa["drop"] = [fmt_pm(m, s) for m, s in zip(fa["drop_mean_mean"], fa["drop_mean_std"])]
@@ -691,13 +742,19 @@ def cmd_summary(args):
            markdown(ag, ["stage", "pair", "group", "jac", "rho"], ["Stage", "Methods", "Group", "Top-5 Jaccard", "Spearman ρ"]), ""]
     sb = stab[stab.group == "all"].copy()
     sb["jac"] = [fmt_pm(m, s) for m, s in zip(sb["jaccard_mean_mean"], sb["jaccard_mean_std"])]
-    if "decision_unchanged_mean" in sb:
-        sb["dec"] = [fmt_pm(m, s) for m, s in zip(sb["decision_unchanged_mean"], sb["decision_unchanged_std"])]
-    else:
-        sb["dec"] = "–"
+    for col, src in (("dec", "decision_unchanged"), ("jac_same", "jaccard_same_decision")):
+        if f"{src}_mean" in sb:
+            sb[col] = [fmt_pm(m, s) for m, s in zip(sb[f"{src}_mean"], sb[f"{src}_std"])]
+        else:
+            sb[col] = "–"
+    sb["n_same"] = ([("–" if pd.isna(v) else f"{v:.0f}") for v in sb["n_same_decision_mean"]]
+                    if "n_same_decision_mean" in sb else "–")
     md += ["## Stability (all sampled alerts)", "",
-           markdown(sb, ["stage", "kind", "method", "n_alerts_per_seed", "jac", "dec"],
-                    ["Stage", "Kind", "Method", "Alerts per seed", "Top-5 Jaccard", "Decision unchanged"]), ""]
+           markdown(sb, ["stage", "kind", "method", "n_alerts_per_seed", "jac", "dec", "jac_same", "n_same"],
+                    ["Stage", "Kind", "Method", "Alerts per seed", "Top-5 Jaccard", "Decision unchanged",
+                     "Top-5 Jaccard (decision unchanged)", "Copies with decision unchanged per seed"]), "",
+           "Perturbation rows: the last two columns use only the noisy copies that keep the original decision, "
+           "so a low value there is not caused by copies that crossed the decision threshold.", ""]
     if "jaccard_mean" in across:
         ac = across[across["jaccard_mean"].notna()].copy()
         ac["group"] = [g if g == "all" else f"{g} (n={n})" for g, n in zip(ac["group"], ac["n_rows"])]

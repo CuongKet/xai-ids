@@ -232,3 +232,39 @@ def test_tables_and_global_top_features():
     assert len(g) == 1  # false alarms are not an attack type
     row = g.iloc[0]
     assert row["top_features"] == "y; x" and row["n"] == 2 and row["paper_overlap"] == 1
+
+
+def test_stability_jaccard_on_copies_with_unchanged_decision():
+    rows = [(0.2, 0.0), (0.4, 1.0), (0.8, 1.0), (0.1, 0.0)]
+    rec = pd.DataFrame(
+        [{"stage": "s", "metric": "stability_perturbation", "method": "m", "group": "a", "row_position": 1,
+          "value": v, "decision_unchanged": d} for v, d in rows]
+        + [{"stage": "s", "metric": "stability_perturbation", "method": "q", "group": "a", "row_position": 1,
+            "value": 0.3, "decision_unchanged": 0.0}]
+        + [{"stage": "s", "metric": "stability_lime_seed", "method": "m", "group": "a", "row_position": 1,
+            "value": 0.5, "decision_unchanged": float("nan")}])
+    t = xm.stability_table(rec)
+    r = t[(t.kind == "perturbation") & (t.method == "m") & (t.group == "all")].iloc[0]
+    assert r["jaccard_mean"] == pytest.approx(0.375)
+    assert r["decision_unchanged"] == pytest.approx(0.5)
+    assert r["n_same_decision"] == 2 and r["jaccard_same_decision"] == pytest.approx(0.6)
+    none_kept = t[(t.kind == "perturbation") & (t.method == "q") & (t.group == "all")].iloc[0]
+    assert none_kept["n_same_decision"] == 0 and np.isnan(none_kept["jaccard_same_decision"])
+    seed_row = t[(t.kind == "lime_seed") & (t.group == "all")].iloc[0]
+    assert np.isnan(seed_row["jaccard_same_decision"])
+
+
+def test_reference_notes():
+    preds = {42: {"stage1": {"p_attack": 0.001, "threshold": 0.01},
+                  "stage2": {"proba": {"DoS": 1.0, "Probe": 0.0}}},
+             43: {"stage1": {"p_attack": 0.002, "threshold": 0.01},
+                  "stage2": {"proba": {"DoS": 0.78, "Probe": 0.22}}}}
+    notes = xm.reference_notes(preds)
+    assert "p(attack) = 0.001, 0.002" in notes[0] and "below the alert threshold in every seed" in notes[0]
+    assert "predicted as DoS (p = 1.000, 0.780 over seeds [42, 43])" in notes[1]
+    mixed = {42: {"stage2": {"proba": {"DoS": 0.9, "Probe": 0.1}}},
+             43: {"stage2": {"proba": {"DoS": 0.2, "Probe": 0.8}}}}
+    assert "seed 42: DoS 0.900; seed 43: Probe 0.800" in xm.reference_notes(mixed)[0]
+    flat = {42: {"stage2": {"proba": {"DoS": 0.4, "Probe": 0.3, "R2L": 0.3}}}}
+    assert xm.reference_notes(flat) == []
+    assert xm.timing_rows("s", {"reference_prediction": {"p_attack": 0.1}, "proba_check_max_diff": 0.0}) == []
