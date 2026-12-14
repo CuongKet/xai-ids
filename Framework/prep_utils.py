@@ -164,8 +164,13 @@ def split_scale_save(
 RESAMPLE_METHODS = ("none", "smote", "kmeans_smote")
 
 
-def resample_attacks(X, y, method: str, seed: int, *, kmeans_clusters: int = 100, k_neighbors: int = 2):
-    """Oversample every class below the largest one up to the largest class size.
+def resample_attacks(
+    X, y, method: str, seed: int, *, kmeans_clusters: int = 100, k_neighbors: int = 2, target_count=None
+):
+    """Oversample every class below the target size up to the target size.
+
+    The target is the largest class size by default; `target_count` sets it explicitly (classes at or above it
+    are left unchanged, e.g. the normal class when attacks are raised to the largest attack class).
 
     Intended for the Stage 2 training split only (attack rows); never call it on validation or test data.
     Each minority class is resampled separately from the original rows, so synthetic rows are never built
@@ -192,7 +197,9 @@ def resample_attacks(X, y, method: str, seed: int, *, kmeans_clusters: int = 100
     if len(X_arr) != len(y_arr):
         raise ValueError("X and y have different numbers of rows")
     classes, counts = np.unique(y_arr, return_counts=True)
-    n_max = int(counts.max())
+    n_max = int(counts.max()) if target_count is None else int(target_count)
+    if n_max < 1:
+        raise ValueError(f"target_count must be at least 1, got {target_count}")
 
     log = []
     new_X, new_y = [], []

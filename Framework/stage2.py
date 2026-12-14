@@ -5,7 +5,10 @@ Normal rows are removed from train, val and test using meta.json["normal_class"]
 classes are mapped to ids 0..k-1. Only the training split is resampled. Features and scaling are the
 preprocessed files as saved: nothing is refitted here.
 
---all-classes trains the same model on all classes including normal (single-stage comparison model).
+--all-classes trains the same model on all classes including normal (single-stage comparison model); with
+resampling, attack classes are raised to the size of the largest attack class (the same target as Stage 2)
+and the normal class is left unchanged.
+--params reads tuned TabNet settings (and optionally `kmeans_clusters`) from a JSON file.
 --save-all-proba also saves the class probabilities for every val and test row, which the two-stage
 runner (two_stage.py) combines with Stage 1.
 
@@ -42,6 +45,36 @@ from All_models import (  # noqa: E402
 from prep_utils import RESAMPLE_METHODS, resample_attacks  # noqa: E402
 
 STAGE2_MODELS = ("tabnet", "lgbm")
+DEFAULT_KMEANS_CLUSTERS = 100
+# Epoch budget and patience come from the command line, so they are not part of a parameter file.
+RUN_CONTROL_PARAMS = ("max_epochs", "patience")
+
+
+def load_params(path):
+    """Read a parameter file: TabNet settings plus an optional `kmeans_clusters`.
+
+    Returns (tabnet_params, kmeans_clusters or None). Unknown keys stop the run.
+    """
+    from tabnet_model import DEFAULT_PARAMS
+
+    if path is None:
+        return {}, None
+    with open(path) as f:
+        params = json.load(f)
+    kmeans_clusters = params.pop("kmeans_clusters", None)
+    allowed = set(DEFAULT_PARAMS) - set(RUN_CONTROL_PARAMS)
+    unknown = sorted(set(params) - allowed)
+    if unknown:
+        raise SystemExit(f"{path}: unknown parameters {unknown}; allowed: {sorted(allowed)} and kmeans_clusters")
+    return params, (int(kmeans_clusters) if kmeans_clusters is not None else None)
+
+
+def resample_target(train_counts, normal_index, all_classes):
+    """Target class size for resampling: the largest attack class (None = largest class, Stage 2 default)."""
+    if not all_classes:
+        return None
+    attack_counts = [int(c) for i, c in enumerate(train_counts) if i != normal_index]
+    return max(attack_counts)
 
 
 def label_map(class_names, normal_index):
@@ -84,6 +117,7 @@ def train_stage2(model_key, X_train, y_train, X_val, y_val, n_classes, seed, arg
             verbose=0 if args.quiet else 1,
             max_epochs=args.max_epochs,
             patience=args.patience,
+            **args.tabnet_params,
         ).fit(X_train, y_train, X_val, y_val)
         train_time = time.time() - start
         print(f"[TABNET] best epoch {model.training_info_['best_epoch']} | {train_time:.1f}s")
@@ -128,7 +162,24 @@ def main():
         "--save-all-proba", action="store_true",
         help="Also save class probabilities for every val and test row (original order) for the two-stage runner.",
     )
+    parser.add_argument(
+        "--params", default=None,
+        help="JSON file with tuned TabNet settings and optionally kmeans_clusters (written by p4_tune.py).",
+    )
+    parser.add_argument(
+        "--kmeans-clusters", type=int, default=None,
+        help=f"k-Means SMOTE cluster count (default {DEFAULT_KMEANS_CLUSTERS}; a value in --params takes precedence).",
+    )
     args = parser.parse_args()
+    args.tabnet_params, params_clusters = load_params(args.params)
+    if args.tabnet_params and args.model != "tabnet":
+        raise SystemExit("--params with TabNet settings requires --model tabnet")
+    if params_clusters is not None:
+        if args.kmeans_clusters is not None and args.kmeans_clusters != params_clusters:
+            print(f"[PARAMS] kmeans_clusters={params_clusters} from {args.params} overrides --kmeans-clusters")
+        args.kmeans_clusters = params_clusters
+    elif args.kmeans_clusters is None:
+        args.kmeans_clusters = DEFAULT_KMEANS_CLUSTERS
 
     output_dir = args.output_dir or os.path.join(args.data_dir, "outputs", "stage2")
     os.makedirs(output_dir, exist_ok=True)
@@ -150,6 +201,7 @@ def main():
         raise SystemExit(f"Classes without training rows: {empty}")
     if args.all_classes and args.resample != "none" and train_counts[normal_index] != train_counts.max():
         raise SystemExit("Single-stage resampling expects the normal class to be the largest (it must not be oversampled).")
+    target_count = resample_target(train_counts, normal_index, args.all_classes)
     print(f"{'Single-stage' if args.all_classes else 'Stage 2'} classes: {attack_names}")
     print(f"Rows: train={len(y_train)} {train_counts.tolist()}, val={len(y_val)}, test={len(y_test)}")
 
@@ -167,7 +219,9 @@ def main():
         print(f"\n==================== Stage 2: {run_name.upper()} | seed={seed} ====================")
         random.seed(seed)
         np.random.seed(seed)
-        X_res, y_res, is_synthetic, resampling_log = resample_attacks(X_train, y_train, args.resample, seed)
+        X_res, y_res, is_synthetic, resampling_log = resample_attacks(
+            X_train, y_train, args.resample, seed, kmeans_clusters=args.kmeans_clusters, target_count=target_count
+        )
         for entry in resampling_log:
             entry["class_name"] = attack_names[entry["class"]]
             print(
@@ -202,7 +256,17 @@ def main():
         with open(os.path.join(run_dir, "label_map.json"), "w") as f:
             json.dump(label_info, f, indent=2)
         with open(os.path.join(run_dir, "resampling_log.json"), "w") as f:
-            json.dump({"method": args.resample, "seed": seed, "classes": resampling_log}, f, indent=2)
+            json.dump(
+                {
+                    "method": args.resample,
+                    "seed": seed,
+                    "kmeans_clusters": args.kmeans_clusters,
+                    "target_count": target_count,
+                    "classes": resampling_log,
+                },
+                f,
+                indent=2,
+            )
         record = {
             "invocation_id": invocation_id,
             "model": run_name,
@@ -213,6 +277,9 @@ def main():
             "train_time_s": train_time,
             "test_pred_time_s": pred_time,
             "training_info": train_info,
+            "params_file": args.params,
+            "tabnet_params": args.tabnet_params,
+            "kmeans_clusters": args.kmeans_clusters,
             "n_train_original": int(len(y_train)),
             "n_train_synthetic": int(is_synthetic.sum()),
             "n_val": int(len(y_val)),

@@ -349,7 +349,8 @@ def cmd_run(args):
              os.path.join(seed_dir, "stage1.log")),
             ("stage2", [py, stage2_py, "--data-dir", args.data_dir, "--model", "tabnet", "--resample", args.resample,
                         "--seeds", str(seed), "--output-dir", stage2_dir, "--max-epochs", str(args.max_epochs),
-                        "--patience", str(args.patience), "--device", args.device, "--save-all-proba", "--quiet"],
+                        "--patience", str(args.patience), "--device", args.device, "--save-all-proba", "--quiet"]
+             + (["--params", args.params] if args.params else []),
              os.path.join(seed_dir, "stage2.log")),
             ("combine", [py, here, "combine", "--data-dir", args.data_dir, "--seed-dir", seed_dir,
                          "--stage2-run-dir", stage2_run_dir, "--seed", str(seed), "--config", config,
@@ -400,6 +401,7 @@ def main():
     pr.add_argument("--patience", type=int, default=10)
     pr.add_argument("--device", default="cpu")
     pr.add_argument("--output-dir", default=None, help="Default: <data-dir>/outputs/two_stage")
+    pr.add_argument("--params", default=None, help="Stage 2 parameter file passed to stage2.py (tuned TabNet settings).")
 
     args = parser.parse_args()
     {"stage1": cmd_stage1, "combine": cmd_combine, "run": cmd_run}[args.command](args)
