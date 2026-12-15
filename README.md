@@ -228,3 +228,17 @@ Outputs: per seed `<seed dir>/xai/` (`faithfulness.csv`, `agreement.csv`, `stabi
 `global_top_features.csv`); over seeds `<config dir>/xai_summary/` (mean ± std over seeds, stability across
 seeds, `tables.md`). `tables.md` also states what each stage predicts for the deletion reference row: when the reference is
 itself predicted as an attack type, deletion says little about alerts of that type.
+
+**Noise variants.** `--noise std` (default) adds noise to every column with more than two training values.
+`--noise realistic` uses the saved preprocessing (`preprocessor.joblib`) to work in raw units and keeps the
+noisy copies plausible: code fields stay unchanged (integer fields with at most 256 training values, such as
+TOS or TCP flags, and the identifier fields listed per dataset in `Framework/noise_fields.json`, such as
+ports and TCP initial window sizes); other integer fields are rounded; every value stays within the training
+range. Its outputs go to `xai_realistic/` and `xai_summary_realistic/`, and `tables.md` lists the class of
+each column. `run` also writes `stage1_flip_by_column.csv`: the share of Stage 1 noisy copies that fall below
+the alert threshold when only one column is perturbed. For an existing run it can be computed on its own:
+
+```bash
+.venv/bin/python Framework/xai_metrics.py flip-by-column \
+    --run-dir Framework/data/nsl_none/outputs/two_stage --data-dir Framework/data/nsl_none --noise std
+```
