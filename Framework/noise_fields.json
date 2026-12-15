@@ -1,0 +1,5 @@
+{
+  "CICIDS-2017": ["Destination Port", "Init_Win_bytes_forward", "Init_Win_bytes_backward"],
+  "RoEduNet-SIMARGL2021": [],
+  "NSL-KDD": []
+}
