@@ -25,7 +25,9 @@ Metrics on the sample:
 Noise variants (--noise): `std` (default) perturbs every column with more than two training values;
 `realistic` works in raw units through the saved preprocessing and also leaves code fields unchanged
 (integer fields with at most 256 training values, and the identifier fields of `noise_fields.json` such as
-ports), rounds the other integer fields and keeps every value inside the training range. Outputs of
+ports), rounds the other integer fields and keeps every value inside the training range. Column kinds are
+decided on all training rows and shared by both stages (a column with at most two values in the Stage 2 rows
+stays fixed there). Outputs of
 `realistic` go to `xai_realistic/` and `xai_summary_realistic/`. `flip-by-column` reports, for Stage 1,
 which single perturbed column makes the noisy copies drop below the alert threshold.
 
@@ -194,6 +196,17 @@ def column_classes(X_model, raw_numeric, identifier_fields=()):
     return out
 
 
+def stage_classes(all_classes, X_stage):
+    """Column classes for a stage trained on a subset of the training rows.
+
+    The kind of a column (code, integer, continuous) is taken from all training rows, so a count field is not
+    treated as a code only because the subset has few distinct values; a column with at most two distinct values
+    in the subset stays fixed, as in the std variant.
+    """
+    fixed = fixed_columns(X_stage.to_numpy())
+    return {c: "fixed" if f else all_classes[c] for c, f in zip(X_stage.columns, fixed)}
+
+
 def scaler_affine(scaler, numeric_columns):
     """(offset, slope) with model value = offset + slope x raw value, for each numeric column."""
     zeros, ones = np.zeros((1, len(numeric_columns))), np.ones((1, len(numeric_columns)))
@@ -344,9 +357,9 @@ def cmd_sample(args):
         dataset = load_json(os.path.join(args.data_dir, "meta.json"))["dataset"]
         ident = identifier_fields(dataset, X_train.columns)
         X_attack = real_attack_rows(X_train, y_train, normal_index)
+        classes = column_classes(X_train, pre.raw_numeric(X_train), ident)
         noise.update({"identifier_fields": ident, "code_max_distinct": CODE_MAX_DISTINCT, "classes": {
-            "stage1": column_classes(X_train, pre.raw_numeric(X_train), ident),
-            "stage2": column_classes(X_attack, pre.raw_numeric(X_attack), ident)}})
+            "stage1": classes, "stage2": stage_classes(classes, X_attack)}})
     test_counts = {FALSE_ALARM if c == normal_index else class_names[c]: int((y_test == c).sum())
                    for c in range(len(class_names))}
     sample = {
@@ -942,7 +955,8 @@ def noise_notes(noise):
         return ["Noise variant: std (1 % of the training std on every column with more than two training values).", ""]
     lines = [f"Noise variant: realistic (1 % of the training std, in raw units; code fields unchanged: integer "
              f"fields with at most {noise['code_max_distinct']} training values and the identifier fields "
-             f"{noise['identifier_fields']}; other integer fields rounded; values kept in the training range).", ""]
+             f"{noise['identifier_fields']}; other integer fields rounded; values kept in the training range; "
+             f"column kinds decided on all training rows).", ""]
     for stage, classes in noise["classes"].items():
         by = {}
         for c, k in classes.items():

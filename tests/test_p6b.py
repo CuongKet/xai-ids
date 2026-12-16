@@ -164,3 +164,22 @@ def test_noise_notes():
                             "classes": {"stage1": {"a": "fixed", "port": "code", "b": "integer"}}})
     text = "\n".join(notes)
     assert "code (1): port" in text and "integer (1): b" in text and "fixed (1)" in text
+
+
+def test_stage_classes_follow_all_training_rows():
+    raw = _raw_frame()
+    # rows of a subset in which "bytes" takes few values and "duration" takes only two
+    sub = raw.iloc[:40].copy()
+    sub["bytes"] = np.tile([10.0, 20.0, 30.0, 40.0], 10)
+    sub["duration"] = np.tile([1.5, 2.5], 20)
+    X, scaler = _model_space(raw, StandardScaler())
+    X_sub = pd.DataFrame(scaler.transform(sub), columns=sub.columns)
+    all_classes = _classes(X, scaler)
+    assert all_classes["bytes"] == "integer"
+    assert _classes(X_sub, scaler)["bytes"] == "code"  # what a per-subset rule would give
+    got = xm.stage_classes(all_classes, X_sub)
+    assert got["bytes"] == "integer"
+    assert got["duration"] == "fixed"  # two values in the subset: unchanged, as in the std variant
+    assert got["tos"] == all_classes["tos"] == "code"
+    assert got["port"] == "code" and got["flag"] == "fixed"
+    assert xm.stage_classes(all_classes, X) == all_classes

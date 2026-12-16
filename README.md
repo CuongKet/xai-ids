@@ -234,9 +234,10 @@ itself predicted as an attack type, deletion says little about alerts of that ty
 noisy copies plausible: code fields stay unchanged (integer fields with at most 256 training values, such as
 TOS or TCP flags, and the identifier fields listed per dataset in `Framework/noise_fields.json`, such as
 ports and TCP initial window sizes); other integer fields are rounded; every value stays within the training
-range. Its outputs go to `xai_realistic/` and `xai_summary_realistic/`, and `tables.md` lists the class of
-each column. `run` also writes `stage1_flip_by_column.csv`: the share of Stage 1 noisy copies that fall below
-the alert threshold when only one column is perturbed. For an existing run it can be computed on its own:
+range. Column kinds are decided on all training rows and used for both stages. Its outputs go to
+`xai_realistic/` and `xai_summary_realistic/`, and `tables.md` lists the class of each column. `run` also
+writes `stage1_flip_by_column.csv`: the share of Stage 1 noisy copies that fall below the alert threshold when
+only one column is perturbed. For an existing run it can be computed on its own:
 
 ```bash
 .venv/bin/python Framework/xai_metrics.py flip-by-column \
