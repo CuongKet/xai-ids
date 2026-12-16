@@ -7,6 +7,7 @@ Works on finished two-stage runs that already have their alert explanations (`al
 Stage 2 TabNet masks, LIME and KernelSHAP (probability of the predicted attack type).
 
     sample          seeded evaluation sample of real test alerts per true class (no model)
+    flip-by-column  Stage 1 decision flips when one column at a time is perturbed (LightGBM only)
     stage1          Stage 1 metrics (LightGBM only)
     stage2          Stage 2 metrics (PyTorch only)
     aggregate-seed  per-seed tables (no model)
@@ -20,6 +21,15 @@ Metrics on the sample:
 - stability: noisy copies of each alert (1 % of each feature's training std; binary and constant columns
   unchanged), LIME with several sampler seeds, and the same test rows explained by models trained with
   different seeds.
+
+Noise variants (--noise): `std` (default) perturbs every column with more than two training values;
+`realistic` works in raw units through the saved preprocessing and also leaves code fields unchanged
+(integer fields with at most 256 training values, and the identifier fields of `noise_fields.json` such as
+ports), rounds the other integer fields and keeps every value inside the training range. Column kinds are
+decided on all training rows and shared by both stages (a column with at most two values in the Stage 2 rows
+stays fixed there). Outputs of
+`realistic` go to `xai_realistic/` and `xai_summary_realistic/`. `flip-by-column` reports, for Stage 1,
+which single perturbed column makes the noisy copies drop below the alert threshold.
 
 Only real rows are used: reference values, noise scale, LIME statistics and the KernelSHAP background come
 from the real training rows of the stage (Stage 2: real attack rows); explained rows are real test alerts.
@@ -65,6 +75,10 @@ N_RANDOM = 10
 N_COPIES = 5
 N_LIME_SEEDS = 5
 NOISE_SHARE = 0.01
+NOISE_KINDS = ("std", "realistic")
+CODE_MAX_DISTINCT = 256
+NOISE_FIELDS_FILE = os.path.join(BASE_DIR, "noise_fields.json")
+UNPERTURBED = ("fixed", "code")
 GLOBAL_TOP = 10
 RARE_TEST_ROWS = 20
 FALSE_ALARM = "false_alarm"
@@ -151,6 +165,132 @@ def perturb(row, std, fixed, seed, share=NOISE_SHARE):
     return np.asarray(row, dtype=np.float64) + noise
 
 
+def is_integer_valued(v):
+    """Every value within 1e-6 x max(1, |value|) of an integer (absorbs float32 rounding of a scaler inverse)."""
+    v = np.asarray(v, dtype=np.float64)
+    return bool(np.all(np.abs(v - np.round(v)) <= 1e-6 * np.maximum(1.0, np.abs(v))))
+
+
+def column_classes(X_model, raw_numeric, identifier_fields=()):
+    """Noise class of each model column for the realistic variant.
+
+    fixed: at most two distinct training values; code: integer-valued with at most CODE_MAX_DISTINCT distinct
+    values, or listed as an identifier field; integer: other integer-valued columns; continuous: the rest.
+    X_model: training rows in model features; raw_numeric: the numeric columns of the same rows in raw units.
+    """
+    cols = list(X_model.columns)
+    fixed = fixed_columns(X_model.to_numpy())
+    ident = set(identifier_fields)
+    out = {}
+    for j, c in enumerate(cols):
+        if fixed[j]:
+            out[c] = "fixed"
+            continue
+        if c not in raw_numeric.columns:
+            raise ValueError(f"Column {c!r} has more than two training values but is not a numeric input column")
+        v = raw_numeric[c].to_numpy(dtype=np.float64)
+        if is_integer_valued(v):
+            out[c] = "code" if c in ident or len(np.unique(np.round(v))) <= CODE_MAX_DISTINCT else "integer"
+        else:
+            out[c] = "code" if c in ident else "continuous"
+    return out
+
+
+def stage_classes(all_classes, X_stage):
+    """Column classes for a stage trained on a subset of the training rows.
+
+    The kind of a column (code, integer, continuous) is taken from all training rows, so a count field is not
+    treated as a code only because the subset has few distinct values; a column with at most two distinct values
+    in the subset stays fixed, as in the std variant.
+    """
+    fixed = fixed_columns(X_stage.to_numpy())
+    return {c: "fixed" if f else all_classes[c] for c, f in zip(X_stage.columns, fixed)}
+
+
+def scaler_affine(scaler, numeric_columns):
+    """(offset, slope) with model value = offset + slope x raw value, for each numeric column."""
+    zeros, ones = np.zeros((1, len(numeric_columns))), np.ones((1, len(numeric_columns)))
+    if hasattr(scaler, "feature_names_in_"):
+        zeros, ones = pd.DataFrame(zeros, columns=numeric_columns), pd.DataFrame(ones, columns=numeric_columns)
+    t0 = np.asarray(scaler.transform(zeros), dtype=np.float64)[0]
+    return t0, np.asarray(scaler.transform(ones), dtype=np.float64)[0] - t0
+
+
+class RealisticNoise:
+    """Noisy copies that stay plausible: same Gaussian draws as `perturb`, then fixed and code columns are
+    restored, integer columns are rounded in raw units, and every perturbed value is kept inside the range
+    spanned by the training rows and the original row."""
+
+    def __init__(self, classes, X_train, offset, slope, numeric_columns, share=NOISE_SHARE):
+        cols = list(X_train.columns)
+        Xa = X_train.to_numpy(dtype=np.float64)
+        kind = np.array([classes[c] for c in cols], dtype=object)
+        self.share = share
+        self.std = Xa.std(axis=0)
+        self.keep = np.isin(kind, UNPERTURBED)
+        self.lo, self.hi = Xa.min(axis=0), Xa.max(axis=0)
+        num_pos = {c: i for i, c in enumerate(numeric_columns)}
+        self.int_idx = np.flatnonzero(kind == "integer")
+        self.cont_idx = np.flatnonzero(kind == "continuous")
+        self.t0 = np.array([offset[num_pos[cols[j]]] for j in self.int_idx], dtype=np.float64)
+        self.s = np.array([slope[num_pos[cols[j]]] for j in self.int_idx], dtype=np.float64)
+
+    def to_raw(self, z):
+        return (np.asarray(z, dtype=np.float64) - self.t0) / self.s
+
+    def __call__(self, row, seed):
+        row = np.asarray(row, dtype=np.float64)
+        z = perturb(row, self.std, self.keep, seed, share=self.share)
+        i = self.int_idx
+        if len(i):
+            lo = np.round(self.to_raw(np.minimum(self.lo[i], row[i])))
+            hi = np.round(self.to_raw(np.maximum(self.hi[i], row[i])))
+            raw = np.clip(np.round(self.to_raw(z[i])), np.minimum(lo, hi), np.maximum(lo, hi))
+            z[i] = self.t0 + self.s * raw
+        c = self.cont_idx
+        if len(c):
+            z[c] = np.clip(z[c], np.minimum(self.lo[c], row[c]), np.maximum(self.hi[c], row[c]))
+        return z
+
+
+def identifier_fields(dataset, columns, path=NOISE_FIELDS_FILE):
+    """Identifier fields of one dataset from noise_fields.json; every listed name must be a column."""
+    fields = load_json(path).get(dataset, [])
+    missing = [c for c in fields if c not in set(columns)]
+    if missing:
+        raise SystemExit(f"{path}: fields {missing} listed for {dataset} are not columns of the data")
+    return list(fields)
+
+
+def load_preprocessor(data_dir):
+    from preprocessor import FittedPreprocessor
+
+    path = os.path.join(data_dir, "preprocessor.joblib")
+    if not os.path.exists(path):
+        raise SystemExit(f"--noise realistic needs the saved preprocessing: {path} not found")
+    return FittedPreprocessor.load(data_dir)
+
+
+def stage_perturber(sample, stage, X_stage_train, data_dir):
+    """perturb_fn(row, seed) for a stage, following the noise variant recorded in sample.json."""
+    noise = sample.get("noise", {"kind": "std"})
+    if noise["kind"] == "std":
+        std, fixed = X_stage_train.to_numpy(dtype=np.float64).std(axis=0), fixed_columns(X_stage_train.to_numpy())
+        return lambda row, seed: perturb(row, std, fixed, seed)
+    pre = load_preprocessor(data_dir)
+    offset, slope = scaler_affine(pre.scaler, pre.numeric_columns)
+    return RealisticNoise(noise["classes"][stage], X_stage_train, offset, slope, pre.numeric_columns)
+
+
+def perturbed_columns(sample, stage, columns, X_stage_train):
+    """Columns that the stage's noise variant actually changes."""
+    noise = sample.get("noise", {"kind": "std"})
+    if noise["kind"] == "std":
+        fixed = fixed_columns(X_stage_train.to_numpy())
+        return [c for c, f in zip(columns, fixed) if not f]
+    return [c for c in columns if noise["classes"][stage][c] not in UNPERTURBED]
+
+
 def common_alert_rows(position_lists):
     """Test row positions that are alerts in every seed."""
     sets = [set(map(int, p)) for p in position_lists]
@@ -184,10 +324,14 @@ def seed_dirs(run_dir, seeds=None):
     return config, dict(sorted(found.items()))
 
 
-def xai_paths(run_dir, seed):
+def noise_suffix(noise):
+    return "" if noise == "std" else f"_{noise}"
+
+
+def xai_paths(run_dir, seed, noise="std"):
     paths = resolve_paths(run_dir, seed)  # "out" = <seed dir>/alerts (the alert explanations)
     paths["alerts"] = paths.pop("out")
-    paths["xai"] = os.path.join(paths["seed_dir"], "xai")
+    paths["xai"] = os.path.join(paths["seed_dir"], "xai" + noise_suffix(noise))
     return paths
 
 
@@ -196,7 +340,7 @@ def alert_groups(y_alerts, class_names, normal_index):
 
 
 def cmd_sample(args):
-    paths = xai_paths(args.run_dir, args.seed)
+    paths = xai_paths(args.run_dir, args.seed, args.noise)
     os.makedirs(paths["xai"], exist_ok=True)
     class_names, normal_index = load_dataset_meta(args.data_dir)
     sel = load_json(os.path.join(paths["alerts"], "selection.json"))
@@ -206,6 +350,16 @@ def cmd_sample(args):
     per_group = sample_per_group(groups, args.per_class, args.stability_per_class, args.seed)
     alert_idx = sorted(i for g in per_group.values() for i in g["sample"])
     stab_idx = sorted(i for g in per_group.values() for i in g["stability"])
+    noise = {"kind": args.noise}
+    if args.noise == "realistic":
+        X_train, _, _, y_train, _, _ = load_artifacts(args.data_dir)
+        pre = load_preprocessor(args.data_dir)
+        dataset = load_json(os.path.join(args.data_dir, "meta.json"))["dataset"]
+        ident = identifier_fields(dataset, X_train.columns)
+        X_attack = real_attack_rows(X_train, y_train, normal_index)
+        classes = column_classes(X_train, pre.raw_numeric(X_train), ident)
+        noise.update({"identifier_fields": ident, "code_max_distinct": CODE_MAX_DISTINCT, "classes": {
+            "stage1": classes, "stage2": stage_classes(classes, X_attack)}})
     test_counts = {FALSE_ALARM if c == normal_index else class_names[c]: int((y_test == c).sum())
                    for c in range(len(class_names))}
     sample = {
@@ -222,6 +376,7 @@ def cmd_sample(args):
                      "lime_num_samples": args.lime_samples, "lime_max_rows": args.lime_max_rows,
                      "kernel_k": args.kernel_k, "kernel_max_rows": args.kernel_max_rows,
                      "kernel_nsamples": args.kernel_nsamples},
+        "noise": noise,
     }
     save_json(sample, os.path.join(paths["xai"], "sample.json"))
     print(f"[SAMPLE] {len(alert_idx)} alerts ({sum(sample['stability'])} for stability) | "
@@ -232,14 +387,17 @@ def cmd_sample(args):
 
 
 def evaluate_stage(stage, X_rows, explain_fn, predict_fn, decision_fn, attrs, signed, sample, reference, std, fixed,
-                   base_seed, slow):
+                   base_seed, slow, perturb_fn=None):
     """Alert-level records of faithfulness, agreement and stability for one stage.
 
     X_rows: (n, f) sampled alerts. explain_fn(method, rows, alert_ids, seeds) -> (n, f) attributions for the
     explained output of the original alerts. predict_fn(rows, alert_ids) -> explained output (n,).
     decision_fn(rows, alert_ids) -> bool array: decision equals the original alert's decision.
     attrs: {method: (n, f)} attributions of the original alerts. slow: methods run on the stability subset only.
+    perturb_fn(row, seed) -> noisy copy; default: `perturb` with std and fixed.
     """
+    if perturb_fn is None:
+        perturb_fn = lambda row, seed: perturb(row, std, fixed, seed)  # noqa: E731
     n, f = X_rows.shape
     groups, positions, stab = sample["group"], sample["row_position"], np.asarray(sample["stability"])
     methods = list(attrs)
@@ -281,7 +439,7 @@ def evaluate_stage(stage, X_rows, explain_fn, predict_fn, decision_fn, attrs, si
         ids = np.flatnonzero(stab) if m in slow else np.arange(n)
         if not len(ids):
             continue
-        copies = np.vstack([perturb(X_rows[i], std, fixed, row_seed(base_seed, positions[i], copy=c + 1))
+        copies = np.vstack([perturb_fn(X_rows[i], row_seed(base_seed, positions[i], copy=c + 1))
                             for i in ids for c in range(N_COPIES)])
         owner = np.repeat(ids, N_COPIES)
         seeds = [row_seed(base_seed, positions[i], copy=c + 1) for i in ids for c in range(N_COPIES)]
@@ -337,7 +495,7 @@ def cmd_stage1(args):
 
     from Shap_Lime import lime_explainer, tree_shap_binary
 
-    paths = xai_paths(args.run_dir, args.seed)
+    paths = xai_paths(args.run_dir, args.seed, args.noise)
     sample = load_json(os.path.join(paths["xai"], "sample.json"))
     st = sample["settings"]
     run = load_run_arrays(paths)
@@ -377,6 +535,7 @@ def cmd_stage1(args):
         reference=reference,
         std=X_train.to_numpy(dtype=np.float64).std(axis=0),
         fixed=fixed_columns(X_train.to_numpy()), base_seed=args.seed, slow={"lime"},
+        perturb_fn=stage_perturber(sample, "stage1", X_train, args.data_dir),
     )
     p5 = load_json(os.path.join(paths["alerts"], "stage1_timing.json"))
     timings = {"treeshap": {"per_alert_s": p5["shap"]["per_alert_s"], "per_alert_from_batch": True},
@@ -395,7 +554,7 @@ def cmd_stage2(args):
     from Shap_Lime import kernel_shap_column, kmeans_background, lime_explainer
     from tabnet_model import TabNetModel
 
-    paths = xai_paths(args.run_dir, args.seed)
+    paths = xai_paths(args.run_dir, args.seed, args.noise)
     sample = load_json(os.path.join(paths["xai"], "sample.json"))
     st = sample["settings"]
     run = load_run_arrays(paths)
@@ -412,7 +571,8 @@ def cmd_stage2(args):
         raise SystemExit(f"Reloaded Stage 2 model does not reproduce the saved probabilities (max diff {diff:.2e})")
     target = np.argmax(run["q_test"][pos], axis=1)  # the type predicted for each original alert
 
-    X_attack = real_attack_rows(X_train, y_train, normal_index).to_numpy(dtype=np.float64)
+    X_attack_df = real_attack_rows(X_train, y_train, normal_index)
+    X_attack = X_attack_df.to_numpy(dtype=np.float64)
     masks_all = np.load(os.path.join(paths["alerts"], "stage2_masks.npy"))
     attrs = {"masks": masks_all[np.asarray(sample["alert_index"])].astype(np.float64)}
     explainer, n_rows = lime_explainer(X_attack, cols, run["attack_names"], seed=args.seed, max_rows=st["lime_max_rows"])
@@ -442,6 +602,7 @@ def cmd_stage2(args):
         "stage2", X_rows, explain_fn, predict_fn, decision_fn, attrs=attrs, signed=STAGE_METHODS["stage2"],
         sample=sample, reference=reference, std=X_attack.std(axis=0),
         fixed=fixed_columns(X_attack), base_seed=args.seed, slow={"lime", "kernelshap"},
+        perturb_fn=stage_perturber(sample, "stage2", X_attack_df, args.data_dir),
     )
     p5 = load_json(os.path.join(paths["alerts"], "stage2_timing.json"))
     timings = {"masks": {"per_alert_s": p5["masks"]["per_alert_s"], "per_alert_from_batch": True},
@@ -538,7 +699,7 @@ def global_top_features(arrays, cols, top=GLOBAL_TOP, paper=None):
 
 
 def cmd_aggregate_seed(args):
-    paths = xai_paths(args.run_dir, args.seed)
+    paths = xai_paths(args.run_dir, args.seed, args.noise)
     out = paths["xai"]
     class_names, normal_index = load_dataset_meta(args.data_dir)
     sample = load_json(os.path.join(out, "sample.json"))
@@ -680,13 +841,13 @@ def markdown(df, columns, headers):
 
 def cmd_summary(args):
     config, found = seed_dirs(args.run_dir, args.seeds)
-    out = os.path.join(config, "xai_summary")
+    out = os.path.join(config, "xai_summary" + noise_suffix(args.noise))
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "CODE_SHA"), "w") as f:
         f.write(code_sha() + "\n")
     class_names, normal_index = load_dataset_meta(args.data_dir)
     y_test = load_split_labels(args.data_dir, "Y_test.pkl")
-    seed_paths = {s: xai_paths(args.run_dir, s) for s in found}
+    seed_paths = {s: xai_paths(args.run_dir, s, args.noise) for s in found}
     tables = {name: {s: pd.read_csv(os.path.join(p["xai"], f"{name}.csv")) for s, p in seed_paths.items()}
               for name in ("faithfulness", "agreement", "stability", "timing", "global_top_features")}
     groups_info = load_json(os.path.join(seed_paths[min(found)]["xai"], "sample.json"))["groups"]
@@ -713,6 +874,8 @@ def cmd_summary(args):
           f"Seeds: {sorted(found)}. Values are mean ± std over seeds of the per-seed means; n = sampled alerts per "
           f"seed (groups marked * have fewer than {RARE_TEST_ROWS} test rows). Deletion reference: median of the "
           "stage's real training rows; random = mean of 10 random feature sets of the same size.", ""]
+    noise = load_json(os.path.join(seed_paths[min(found)]["xai"], "sample.json")).get("noise", {"kind": "std"})
+    md += noise_notes(noise)
     f5 = faith[faith.k == 3].copy()
     f5["group"] = f5["group"].map(lab)
     for c in ("drop_mean", "random_drop_mean", "share_better_than_random"):
@@ -778,9 +941,109 @@ def cmd_summary(args):
     md += [f"## Top {GLOBAL_TOP} features per attack type (seed {min(found)})", "",
            markdown(gt, ["stage", "method", "attack_type", "n", "top_features"] + (["paper_overlap"] if "paper_overlap" in gt else []),
                     ["Stage", "Method", "Attack type", "n", "Top features"] + (["Overlap with [A]"] if "paper_overlap" in gt else [])), ""]
+    flips = os.path.join(out, "stage1_flip_by_column.csv")
+    if os.path.exists(flips):
+        md += flip_markdown(pd.read_csv(flips))
     with open(os.path.join(out, "tables.md"), "w") as f:
         f.write("\n".join(md))
     print(f"[SUMMARY] seeds {sorted(found)} -> {out}")
+
+
+def noise_notes(noise):
+    """tables.md lines describing the noise variant of the stability test."""
+    if noise["kind"] == "std":
+        return ["Noise variant: std (1 % of the training std on every column with more than two training values).", ""]
+    lines = [f"Noise variant: realistic (1 % of the training std, in raw units; code fields unchanged: integer "
+             f"fields with at most {noise['code_max_distinct']} training values and the identifier fields "
+             f"{noise['identifier_fields']}; other integer fields rounded; values kept in the training range; "
+             f"column kinds decided on all training rows).", ""]
+    for stage, classes in noise["classes"].items():
+        by = {}
+        for c, k in classes.items():
+            by.setdefault(k, []).append(c)
+        parts = [f"{k} ({len(by[k])}): {', '.join(by[k])}" if k != "fixed" else f"fixed ({len(by[k])})"
+                 for k in ("fixed", "code", "integer", "continuous") if k in by]
+        lines += [f"- {stage} column classes: " + "; ".join(parts)]
+    return lines + [""]
+
+
+def flip_markdown(df, top=15):
+    d = df.sort_values("flip_share_mean", ascending=False, kind="stable")
+    allrow, cols = d[d["column"] == "(all columns)"], d[d["column"] != "(all columns)"].head(top)
+    d = pd.concat([allrow, cols])
+    d["share"] = [fmt_pm(m, s) for m, s in zip(d["flip_share_mean"], d["flip_share_std"])]
+    return ["## Stage 1 decision flips by perturbed column", "",
+            markdown(d, ["column", "class", "share"], ["Column", "Class", "Copies below the threshold"]), "",
+            "Share of the noisy copies of the sampled Stage 1 alerts that fall below the alert threshold when only "
+            "that column takes its noisy value (first row: all columns, as in the stability test); mean ± std "
+            f"over seeds; top {top} columns.", ""]
+
+
+def flip_by_column(X_rows, copies_per_row, proba_fn, threshold, columns, perturbed):
+    """Share of copies below the threshold when only one column takes its noisy value.
+
+    X_rows: (n, f) alerts; copies_per_row: (n, c, f) noisy copies. Returns a DataFrame (column, flip_share), the
+    first row for all perturbed columns at once.
+    """
+    n, c, f = copies_per_row.shape
+    flat = copies_per_row.reshape(n * c, f)
+    base = np.repeat(X_rows, c, axis=0)
+    rows = [{"column": "(all columns)", "flip_share": float(np.mean(proba_fn(flat) < threshold))}]
+    for name in perturbed:
+        j = columns.index(name)
+        Z = base.copy()
+        Z[:, j] = flat[:, j]
+        rows.append({"column": name, "flip_share": float(np.mean(proba_fn(Z) < threshold))})
+    return pd.DataFrame(rows)
+
+
+def cmd_flip_by_column(args):
+    if "torch" in sys.modules:
+        raise SystemExit("PyTorch is loaded in this process; Stage 1 (LightGBM) must run in its own process.")
+    import joblib
+
+    config, found = seed_dirs(args.run_dir, args.seeds)
+    X_train, _, X_test, _, _, _ = load_artifacts(args.data_dir)
+    cols = X_train.columns.tolist()
+    per_seed = []
+    for seed in found:
+        paths = xai_paths(args.run_dir, seed, args.noise)
+        sample_path = os.path.join(paths["xai"], "sample.json")
+        if not os.path.exists(sample_path):
+            raise SystemExit(f"No {sample_path}: run `xai_metrics.py run --noise {args.noise}` first")
+        sample = load_json(sample_path)
+        pos = np.asarray(sample["row_position"], dtype=np.int64)
+        X_rows = X_test.iloc[pos].to_numpy(dtype=np.float64)
+        model = joblib.load(os.path.join(paths["stage1"], "model.joblib"))
+        thr = load_run_arrays(paths)["threshold"]
+
+        def proba(Z):
+            return model.predict_proba(pd.DataFrame(np.asarray(Z, dtype=np.float64), columns=cols))[:, 1]
+
+        if len(pos) and float(proba(X_rows).min()) < thr:
+            raise SystemExit(f"Seed {seed}: a sampled alert is below the Stage 1 threshold; sample and run do not match")
+        perturb_fn = stage_perturber(sample, "stage1", X_train, args.data_dir)
+        copies = np.stack([[perturb_fn(X_rows[i], row_seed(seed, int(pos[i]), copy=c + 1)) for c in range(N_COPIES)]
+                           for i in range(len(pos))]) if len(pos) else np.zeros((0, N_COPIES, len(cols)))
+        perturbed = perturbed_columns(sample, "stage1", cols, X_train)
+        df = flip_by_column(X_rows, copies, proba, thr, cols, perturbed)
+        classes = sample.get("noise", {}).get("classes", {}).get("stage1")
+        df["class"] = ["all" if c == "(all columns)" else (classes[c] if classes else "perturbed") for c in df["column"]]
+        df.to_csv(os.path.join(paths["xai"], "stage1_flip_by_column.csv"), index=False)
+        per_seed.append(df.assign(seed=seed))
+        print(f"[FLIP] seed {seed}: {len(pos)} alerts x {N_COPIES} copies, all columns "
+              f"{df['flip_share'].iloc[0]:.3f} below the threshold")
+    df = pd.concat(per_seed, ignore_index=True)
+    rows = []
+    for (col, cls), d in df.groupby(["column", "class"], sort=False):
+        m, s, k = mean_std(d["flip_share"].tolist())
+        rows.append({"column": col, "class": cls, "n_seeds": k, "flip_share_mean": m, "flip_share_std": s})
+    out = os.path.join(config, "xai_summary" + noise_suffix(args.noise))
+    os.makedirs(out, exist_ok=True)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "stage1_flip_by_column.csv"), index=False)
+    with open(os.path.join(out, "stage1_flip_by_column.md"), "w") as f:
+        f.write("\n".join(flip_markdown(pd.DataFrame(rows))))
+    print(f"[FLIP] seeds {list(found)} -> {out}")
 
 
 # ---------------------------------------------------------------- orchestrator
@@ -789,7 +1052,7 @@ def cmd_summary(args):
 def cmd_run(args):
     config, found = seed_dirs(args.run_dir, args.seeds)
     py, here = sys.executable, os.path.abspath(__file__)
-    common = ["--run-dir", args.run_dir, "--data-dir", args.data_dir]
+    common = ["--run-dir", args.run_dir, "--data-dir", args.data_dir, "--noise", args.noise]
     sample_opts = ["--per-class", str(args.per_class), "--stability-per-class", str(args.stability_per_class),
                    "--lime-samples", str(args.lime_samples), "--lime-max-rows", str(args.lime_max_rows),
                    "--kernel-k", str(args.kernel_k), "--kernel-max-rows", str(args.kernel_max_rows),
@@ -797,7 +1060,7 @@ def cmd_run(args):
     paper = ["--paper-features", args.paper_features] if args.paper_features else []
     t0 = time.time()
     for seed in found:
-        xai_dir = xai_paths(args.run_dir, seed)["xai"]
+        xai_dir = xai_paths(args.run_dir, seed, args.noise)["xai"]
         os.makedirs(xai_dir, exist_ok=True)
         with open(os.path.join(xai_dir, "CODE_SHA"), "w") as f:
             f.write(code_sha() + "\n")
@@ -813,25 +1076,29 @@ def cmd_run(args):
         for _, _, log in steps:
             with open(log) as f:
                 print("".join(line for line in f if line.startswith("[")), end="")
-    summary = [("summary", [py, here, "summary", *common, "--seeds", *map(str, found)],
-                os.path.join(config, "xai_summary.log"))]
-    failed = run_steps(summary)
+    out = os.path.join(config, "xai_summary" + noise_suffix(args.noise))
+    log = os.path.join(config, "xai_summary" + noise_suffix(args.noise))
+    final = [("flip-by-column", [py, here, "flip-by-column", *common, "--seeds", *map(str, found)], log + "_flip.log"),
+             ("summary", [py, here, "summary", *common, "--seeds", *map(str, found)], log + ".log")]
+    failed = run_steps(final)
     if failed:
-        raise SystemExit(f"Summary failed:\n{failed[2]}")
-    print(f"Explanation quality for seeds {list(found)} in {time.time() - t0:.0f}s -> {os.path.join(config, 'xai_summary')}")
+        raise SystemExit(f"Step '{failed[0]}' failed:\n{failed[2]}")
+    print(f"Explanation quality for seeds {list(found)} in {time.time() - t0:.0f}s -> {out}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     cmds = {"run": cmd_run, "sample": cmd_sample, "stage1": cmd_stage1, "stage2": cmd_stage2,
-            "aggregate-seed": cmd_aggregate_seed, "summary": cmd_summary}
+            "aggregate-seed": cmd_aggregate_seed, "summary": cmd_summary, "flip-by-column": cmd_flip_by_column}
     for name, fn in cmds.items():
         p = sub.add_parser(name)
         p.set_defaults(fn=fn)
         p.add_argument("--run-dir", required=True, help="two_stage.py run output folder with alert explanations")
         p.add_argument("--data-dir", required=True)
-        if name in ("run", "summary"):
+        p.add_argument("--noise", choices=NOISE_KINDS, default="std",
+                       help="stability noise variant (default std; realistic needs preprocessor.joblib)")
+        if name in ("run", "summary", "flip-by-column"):
             p.add_argument("--seeds", type=int, nargs="+", default=None, help="default: every seed with alerts/")
         else:
             p.add_argument("--seed", type=int, required=True)
